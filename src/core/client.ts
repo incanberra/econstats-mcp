@@ -1,9 +1,10 @@
+import {rankCatalogue} from './catalogue-search';
 import { createLayeredCache, type LayeredCache } from "./cache";
-import {checkedJson,legacyFailure,worldBankPages,worldBankUrl,formatWorldBank,ecbUrl,formatEcb} from "./legacy";
-import {AccessError,accessGovernor,type Provider} from "./access";
+import {checkedJson,legacyFailure,worldBankPages,worldBankUrl,formatWorldBank,ecbUrl,formatEcb,ECB_CATALOG_URL,buildEcbStructureUrl,requestEcbXml,formatEcbDatasets,formatEcbStructure} from "./legacy";
+import {AccessError,ValidationError,accessGovernor,type Provider} from "./access";
 import {connectionHealth} from "./health";
-import { buildImfDataUrl, fetchImfData, fetchImfDatasets, fetchImfStructure, type ImfDataParams } from "./imf";
-import { buildOecdCatalogUrl, buildOecdDataUrl, buildOecdStructureUrl, formatOecdCsv, formatOecdDatasets, formatOecdStructure, requestOecd, type OecdDataParams, type OecdSpace } from "./oecd";
+import { buildImfDataUrl, buildImfStructureUrl, fetchImfData, formatImfDatasets, formatImfStructure, IMF_CATALOG_URL, requestImf, type ImfDataParams } from "./imf";
+import { buildOecdCatalogUrl, buildOecdDataUrl, buildOecdStructureUrl, formatOecdCsv, parseOecdCatalogue, formatOecdCatalogue, formatOecdStructure, requestOecd, type OecdDataParams, type OecdSpace } from "./oecd";
 import { EUROSTAT_CATALOG_URL, buildEurostatDataUrl, buildEurostatStructureUrl, formatEurostatDatasets, formatEurostatStructure, formatEurostatJson, validateEurostatFilters, requestEurostat, type EurostatDataParams } from "./eurostat";
 import { BIS_CATALOG_URL, buildBisDataUrl, buildBisStructureUrl, formatBisDatasets, formatBisStructure, getBisDefinition, validateBisKey, formatBisCsv, requestBis, type BisDataParams } from "./bis";
 import {selectionEvidence,eiaObservationResponse} from "./selection-data";
@@ -11,10 +12,16 @@ import {selectSource, type SelectionParams} from "./selection";
 import {buildEiaMetadataUrl,buildEiaDataUrl,validateEiaMetadata,validateEiaSelection,formatEiaRoutes,formatEiaMetadata,formatEiaFacets,formatEiaData,requestEia,type EiaDataParams} from "./eia";
 import {fetchStructured} from './structured-data';
 import {RevisionTracker} from './revisions';
+import {getOecdDefinition} from './oecd-metadata';
+import {formatOecdDefinition} from './oecd';
+import {phase} from './request-context';
 import {ABS_CATALOG_URL,absCatalogue,absStructure,buildAbsStructureUrl,requestAbs,sdmxDefinition} from './abs';
 import {dataSeries,finishResult} from './result';
 import type {Retrieval} from './selection';
 import {comtradeReferences,comtradeProducts,comtradeAvailability,type ComtradeReference,type ComtradeClassification,type ComtradeSelection} from './comtrade';
+import {portwatchLocations,portwatchMetadata,type PortwatchDataset} from './portwatch';
+import {faostatDomains,faostatCodes} from './faostat';
+import type {FaostatDomain} from './faostat-catalog';
 
 type FredUnits = "lin" | "pc1" | "pch" | "ch1" | "chg";
 
@@ -80,12 +87,14 @@ export class EconStatsCoreClient {
 
   private async legacyCall(provider:Provider,work:()=>Promise<string>):Promise<string>{
     try{return await work();}catch(error){
+      if(error instanceof ValidationError)return error.message;
       const kind=error instanceof AccessError?error.kind:"invalid_response";
       if(kind!=="budget_exhausted"&&kind!=="rate_limited")await accessGovernor().record(provider,kind).catch(()=>{});
       return `${provider} error: ${error instanceof AccessError?error.message:"Invalid response or request; check parameters and provider metadata."}`;
     }
   }
-  async connectionHealth(sources?:Provider[],probe=false){return JSON.stringify(await connectionHealth(this.env,sources,probe),null,2);}
+  async connectionHealthData(sources?:Provider[],probe=false){return connectionHealth(this.env,sources,probe);}
+  async connectionHealth(sources?:Provider[],probe=false){return JSON.stringify(await this.connectionHealthData(sources,probe),null,2);}
   async fredSearch(query:string){return this.legacyCall("FRED",()=>this.fredSearchUnsafe(query));}
   async fredGetSeries(seriesId:string,limit:number,units:FredUnits){return this.legacyCall("FRED",()=>this.fredGetSeriesUnsafe(seriesId,limit,units));}
   async blsGetSeries(seriesIds:string[],startYear?:string,endYear?:string){return this.legacyCall("BLS",()=>this.blsGetSeriesUnsafe(seriesIds,startYear,endYear));}
@@ -97,17 +106,27 @@ export class EconStatsCoreClient {
     return HOT_FRED_SERIES.has(seriesId) ? TTL.fredSeriesHot : TTL.fredSeriesStandard;
   }
 
-  async selectSource(params: SelectionParams): Promise<string> {
-    return JSON.stringify(await selectSource(params,{FRED:!!this.env.FRED_KEY,BEA:!!this.env.BEA_KEY,EIA:!!this.env.EIA_KEY},async r=>{
-      const e=await selectionEvidence(r,this.env,this.cache);
+  async selectSourceData(params: SelectionParams) {
+    return selectSource(params,{FRED:!!this.env.FRED_KEY,BEA:!!this.env.BEA_KEY,EIA:!!this.env.EIA_KEY,COMTRADE:!!this.env.COMTRADE_KEY},async r=>{
+      const e=await selectionEvidence(r,this.env,this.cache,{startPeriod:params.startPeriod,endPeriod:params.endPeriod},params.fresh);
       const s=dataSeries(`verified:${e.measure}`,{...e.dimensions,country:e.country},e.urls[0],{frequency:e.frequency,unit:e.unit,unitMultiplier:e.unitMultiplier,adjustment:e.adjustment,transformation:e.transformation,urls:e.urls,notes:e.notes,observations:e.observations.map(o=>({...o,attributes:o.attributes??{}}))});
       const tracked=await this.revisions.track(finishResult(e.source,{},[s],e.retrievedAt,120));
       return {...e,revision:tracked.series[0].revision};
-    }),null,2);
+    });
+  }
+  async selectSource(params: SelectionParams): Promise<string> {
+    return JSON.stringify(await this.selectSourceData(params),null,2);
   }
 
-  async getStructuredData(request:Retrieval,fresh=false){return this.revisions.track(await fetchStructured(request,this.env,this.cache,fresh));}
+  async getStructuredData(request:Retrieval,fresh=false){
+    const result=await fetchStructured(request,this.env,this.cache,fresh);
+    return phase('result.revisions',()=>this.revisions.track(result));
+  }
   async revisionHistory(seriesId:string,limit=10){return this.revisions.history(seriesId,limit);}
+  async portwatchListLocations(dataset:PortwatchDataset,query?:string,country?:string,offset=0,limit=30){return portwatchLocations(this.cache,dataset,query,country,offset,limit);}
+  async portwatchGetMetadata(dataset:PortwatchDataset){return portwatchMetadata(this.cache,dataset);}
+  async faostatListDomains(){return faostatDomains();}
+  async faostatListCodes(domain:FaostatDomain,dimension:'area'|'item'|'element',query?:string,offset=0,limit=30){return faostatCodes(domain,dimension,query,offset,limit);}
   async comtradeReferences(reference:ComtradeReference,query?:string,offset=0,limit=50){return comtradeReferences(this.cache,reference,query,offset,limit);}
   async comtradeProducts(classification:ComtradeClassification,query?:string,offset=0,limit=50){return comtradeProducts(this.cache,classification,query,offset,limit);}
   async comtradeAvailability(params:ComtradeSelection,fresh=false){return comtradeAvailability(this.cache,params,this.env.COMTRADE_KEY,fresh);}
@@ -389,7 +408,13 @@ export class EconStatsCoreClient {
 
   async imfListDatasets(query?: string): Promise<string> {
     try {
-      return await this.cache.getOrCompute(`imf:catalog:v1:${query ?? ""}`, TTL.imfData, () => fetchImfDatasets(query));
+      // Cache the complete IMF catalogue XML once so distinct keyword searches share one download.
+      const xml = await this.cache.getOrCompute("imf:catalog:v2:raw", TTL.imfData, async () => {
+        const text = await requestImf(IMF_CATALOG_URL, true);
+        formatImfDatasets(text, "");
+        return text;
+      });
+      return formatImfDatasets(xml, query);
     } catch (error) {
       return `IMF error: ${error instanceof Error ? error.message : "Request failed"}`;
     }
@@ -397,8 +422,14 @@ export class EconStatsCoreClient {
 
   async imfGetStructure(databaseId: string, dimensionId?: string, query?: string): Promise<string> {
     try {
-      const key = JSON.stringify([databaseId, dimensionId, query]);
-      return await this.cache.getOrCompute(`imf:structure:v1:${key}`, TTL.imfData, () => fetchImfStructure(databaseId, dimensionId, query));
+      // Share exact raw structure XML cache key with imf_get_data to avoid duplicate downloads.
+      const url = buildImfStructureUrl(databaseId);
+      const xml = await this.cache.getOrCompute(`imf:structure:v2:${url}`, TTL.imfData, async () => {
+        const text = await requestImf(url, true);
+        formatImfStructure(text, databaseId);
+        return text;
+      });
+      return formatImfStructure(xml, databaseId, dimensionId, query);
     } catch (error) {
       return `IMF error: ${error instanceof Error ? error.message : "Request failed"}`;
     }
@@ -406,14 +437,12 @@ export class EconStatsCoreClient {
 
   async oecdListDatasets(query?: string, offset = 0, limit = 20, space?: OecdSpace): Promise<string> {
     try {
-      // Cache the catalogue once; different searches share the same upstream download.
+      // Share both the download and parsing across concurrent searches. Caching
+      // raw XML caused every search to reparse the full catalogue on the HTTP loop.
       const url = buildOecdCatalogUrl(space);
-      const xml = await this.cache.getOrCompute(`oecd:catalog:v2:${url}`, TTL.oecdMetadata, async () => {
-        const text = await requestOecd(url, true);
-        formatOecdDatasets(text, "", 0, 20, space); // Reject malformed responses before caching.
-        return text;
-      });
-      return formatOecdDatasets(xml, query, offset, limit, space);
+      const catalogue = await this.cache.getOrCompute(`oecd:catalog-index:v3:${url}`, TTL.oecdMetadata,
+        async () => parseOecdCatalogue(await requestOecd(url, true)));
+      return formatOecdCatalogue(catalogue, query, offset, limit, space);
     } catch (error) {
       return `OECD error: ${error instanceof Error ? error.message : "Request failed"}`;
     }
@@ -421,13 +450,7 @@ export class EconStatsCoreClient {
 
   async oecdGetStructure(datasetId: string, version?: string, dimensionId?: string, query?: string, space?: OecdSpace): Promise<string> {
     try {
-      const url = buildOecdStructureUrl(datasetId, version, space);
-      const xml = await this.cache.getOrCompute(`oecd:structure:v1:${url}`, TTL.oecdMetadata, async () => {
-        const text = await requestOecd(url, true);
-        formatOecdStructure(text, datasetId, version, undefined, "", space);
-        return text;
-      });
-      return formatOecdStructure(xml, datasetId, version, dimensionId, query, space);
+      return formatOecdDefinition(await getOecdDefinition(this.cache,datasetId,version,space),datasetId,dimensionId,query,space);
     } catch (error) {
       return `OECD error: ${error instanceof Error ? error.message : "Request failed"}`;
     }
@@ -580,17 +603,90 @@ export class EconStatsCoreClient {
     return this.legacyCall("WORLD_BANK",async()=>{
       const url=new URL("https://api.worldbank.org/v2/indicator?format=json&source=2&per_page=1000");
       const catalogue=await this.cache.getOrCompute("worldbank:catalog:v3",TTL.worldBankSearch,()=>worldBankPages(url));
-      const terms=query.toLowerCase().split(/\s+/).filter(Boolean);
-      const matches=catalogue.rows.filter((r:any)=>terms.every(t=>`${r.id} ${r.name} ${r.sourceNote??""}`.toLowerCase().includes(t)));
-      const score=(r:any)=>(String(r.name).toLowerCase().replace(/[^a-z0-9]+/g," ").trim()===terms.join(" ")?1000:0)+terms.reduce((s,t)=>s+(`${r.id} ${r.name}`.toLowerCase().includes(t)?10:0),0);
-      matches.sort((a:any,b:any)=>score(b)-score(a)||a.id.localeCompare(b.id));
+      const matches=rankCatalogue(catalogue.rows,query,(r:any)=>({id:r.id,name:r.name,description:r.sourceNote}));
       return `${matches.slice(0,30).map((r:any)=>`${r.id}: ${r.name}`).join("\n")||"No matching WDI indicators."}\nShowing ${Math.min(30,matches.length)} of ${matches.length} matches across the complete downloaded WDI catalogue (${catalogue.pages} pages).\nSource: ${url}\nCatalogue updated: ${catalogue.updated}`;
     });
   }
+  async ecbListDatasets(query?: string, offset = 0, limit = 20) {
+    const xml = await this.cache.getOrCompute("ecb:catalog:v1", TTL.ecbData, async () => {
+      const text = await requestEcbXml(ECB_CATALOG_URL);
+      formatEcbDatasets(text);
+      return text;
+    });
+    return formatEcbDatasets(xml, query, offset, limit);
+  }
+
+  async ecbGetStructure(flowRef: string, dimensionId?: string, query?: string, offset = 0, limit = 50) {
+    const url = buildEcbStructureUrl(flowRef);
+    const xml = await this.cache.getOrCompute(`ecb:structure:v1:${url}`, TTL.ecbData, async () => {
+      const text = await requestEcbXml(url);
+      formatEcbStructure(text, flowRef);
+      return text;
+    });
+    return formatEcbStructure(xml, flowRef, dimensionId, query, offset, limit);
+  }
+
   async ecbGetData(params:{flowRef:string;key:string;startPeriod?:string;endPeriod?:string}):Promise<string>{
     return this.legacyCall("ECB",async()=>{
       const url=ecbUrl(params);
       return this.cache.getOrCompute(`ecb:data:v3:${url}`,TTL.ecbData,async()=>formatEcb(await checkedJson(url,{headers:{Accept:"application/json"}}),url));
+    });
+  }
+
+  private validateCpiMonthDate(dateStr: string, label: string): void {
+    if (!/^\d{4}-(0[1-9]|1[0-2])-01$/.test(dateStr)) {
+      throw new ValidationError(`Invalid ${label} '${dateStr}'. Use first-of-month format YYYY-MM-01 (e.g. 2000-01-01).`, "FRED");
+    }
+  }
+
+  async inflationAdjustStructured(amount: number, fromDate: string, toDate: string) {
+    if (!this.env.FRED_KEY) throw new AccessError("FRED", "missing_key", "FRED_API_KEY is not configured.");
+    if (typeof amount !== "number" || !Number.isFinite(amount)) {
+      throw new ValidationError("amount must be a finite number.", "FRED");
+    }
+    this.validateCpiMonthDate(fromDate, "from_date");
+    this.validateCpiMonthDate(toDate, "to_date");
+
+    const key = `inflation:adjust:v2:${amount}:from=${fromDate}:to=${toDate}`;
+    return this.cache.getOrCompute(key, TTL.inflationAdjust, async () => {
+      const buildObsUrl = (date: string) => {
+        const u = new URL("https://api.stlouisfed.org/fred/series/observations");
+        u.search = new URLSearchParams({
+          series_id: "CPIAUCNS",
+          api_key: this.env.FRED_KEY!,
+          file_type: "json",
+          observation_start: date,
+          observation_end: date,
+          limit: "1",
+        }).toString();
+        return u;
+      };
+      const [fromData, toData] = await Promise.all([
+        checkedJson(buildObsUrl(fromDate)),
+        checkedJson(buildObsUrl(toDate)),
+      ]);
+
+      const fromCpi = Number(fromData.observations?.[0]?.value);
+      const toCpi = Number(toData.observations?.[0]?.value);
+      if (!Number.isFinite(fromCpi) || !Number.isFinite(toCpi) || fromCpi <= 0 || toCpi <= 0) {
+        legacyFailure("FRED", "request_rejected", "CPI data not available for requested dates.");
+      }
+
+      const adjusted = amount * (toCpi / fromCpi);
+      const cumulativeInflationPct = ((toCpi / fromCpi) - 1) * 100;
+      return {
+        source: "FRED" as const,
+        series_id: "CPIAUCNS",
+        url: "https://fred.stlouisfed.org/series/CPIAUCNS",
+        retrievedAt: new Date().toISOString(),
+        amount,
+        from_date: fromDate,
+        to_date: toDate,
+        from_cpi: fromCpi,
+        to_cpi: toCpi,
+        adjusted_amount: Number(adjusted.toFixed(2)),
+        cumulative_inflation_pct: Number(cumulativeInflationPct.toFixed(1)),
+      };
     });
   }
 
@@ -599,31 +695,8 @@ export class EconStatsCoreClient {
     fromDate: string,
     toDate: string,
   ): Promise<string> {
-    if (!this.env.FRED_KEY) throw new AccessError("FRED","missing_key","FRED_API_KEY is not configured.");
-
-    const key = `inflation:adjust:${amount}:from=${fromDate}:to=${toDate}`;
-    return this.cache.getOrCompute(key, TTL.inflationAdjust, async () => {
-      const [fromRes, toRes] = await Promise.all([
-        checkedJson(
-          `https://api.stlouisfed.org/fred/series/observations?series_id=CPIAUCNS&api_key=${this.env.FRED_KEY}&file_type=json&observation_start=${fromDate}&observation_end=${fromDate}&limit=1`,
-        ),
-        checkedJson(
-          `https://api.stlouisfed.org/fred/series/observations?series_id=CPIAUCNS&api_key=${this.env.FRED_KEY}&file_type=json&observation_start=${toDate}&observation_end=${toDate}&limit=1`,
-        ),
-      ]);
-
-      const fromData = fromRes;
-      const toData = toRes;
-      const fromCpi = parseFloat(fromData.observations?.[0]?.value);
-      const toCpi = parseFloat(toData.observations?.[0]?.value);
-      if (isNaN(fromCpi) || isNaN(toCpi)) {
-        legacyFailure("FRED","request_rejected","CPI data not available for requested dates.");
-      }
-
-      const adjusted = amount * (toCpi / fromCpi);
-      const cumulativeInflation = ((toCpi / fromCpi) - 1) * 100;
-      return `$${amount} from ${fromDate} = $${adjusted.toFixed(2)} in ${toDate} dollars\nCPI ${fromDate}: ${fromCpi}\nCPI ${toDate}: ${toCpi}\nCumulative inflation: ${cumulativeInflation.toFixed(1)}%`;
-    });
+    const r = await this.inflationAdjustStructured(amount, fromDate, toDate);
+    return `$${r.amount} from ${r.from_date} = $${r.adjusted_amount.toFixed(2)} in ${r.to_date} dollars\nCPI ${r.from_date}: ${r.from_cpi}\nCPI ${r.to_date}: ${r.to_cpi}\nCumulative inflation: ${r.cumulative_inflation_pct.toFixed(1)}%\nSource: FRED CPIAUCNS (${r.url})\nRetrieved: ${r.retrievedAt}`;
   }
 
   private async checkReleaseCalendarUnsafe(): Promise<string> {
@@ -640,21 +713,23 @@ export class EconStatsCoreClient {
         { id: 127, name: "JOLTS", source: "BLS" },
       ];
       const today = new Date().toISOString().slice(0, 10);
-      const results: string[] = [];
 
-      for (const release of releases) {
-        try {
-          const res = await checkedJson(
-            `https://api.stlouisfed.org/fred/release/dates?release_id=${release.id}&api_key=${this.env.FRED_KEY}&file_type=json&sort_order=desc&limit=3`,
-          );
-          const data = res;
+      const results = await Promise.all(
+        releases.map(async (release) => {
+          const u = new URL("https://api.stlouisfed.org/fred/release/dates");
+          u.search = new URLSearchParams({
+            release_id: String(release.id),
+            api_key: this.env.FRED_KEY!,
+            file_type: "json",
+            sort_order: "desc",
+            limit: "3",
+          }).toString();
+          const data = await checkedJson(u);
           const dates = data.release_dates?.map((item: { date: string }) => item.date) ?? [];
           const isToday = dates.includes(today);
-          results.push(
-            `${release.name}: last=${dates[0] ?? "?"}${isToday ? ` ** RELEASED TODAY — use ${release.source} direct **` : ""}`,
-          );
-        } catch(error) {throw error;}
-      }
+          return `${release.name}: last=${dates[0] ?? "?"}${isToday ? ` ** RELEASED TODAY — use ${release.source} direct **` : ""}`;
+        }),
+      );
 
       return `Today: ${today}\n\n${results.join("\n")}`;
     });
@@ -677,7 +752,10 @@ export class EconStatsCoreClient {
     console.error(`Pre-fetching ${hotSeries.length} release-day series...`);
     for (const series of hotSeries) {
       try {
-        await this.fredGetSeries(series.id, 36, series.units);
+        await this.getStructuredData({
+          tool: "fred_get_series",
+          arguments: { series_id: series.id, limit: 36, units: series.units },
+        });
       } catch {}
     }
     console.error("Pre-fetch complete.");

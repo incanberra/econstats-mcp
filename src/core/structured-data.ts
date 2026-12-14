@@ -1,47 +1,45 @@
-import {parse} from 'csv-parse/sync';
+import {parseSdmxCsv} from './sdmx-csv';
+export {parseSdmxCsv} from './sdmx-csv';
+import {getOecdDefinition} from './oecd-metadata';
+import {parseOecdJob} from './oecd-parse-client';
+import {phase} from './request-context';
+import {oecdStages} from './oecd-stage';
 import {type LayeredCache} from './cache';
 import {checkedJson,worldBankPages,worldBankUrl,formatWorldBank,ecbUrl,formatEcb} from './legacy';
-import {fetchRetry} from './http';
-import {buildImfDataUrl,formatImfCsv} from './imf';
-import {buildOecdDataUrl,buildOecdStructureUrl,requestOecd,formatOecdCsv} from './oecd';
+import {buildImfDataUrl,formatImfCsv,requestImf,buildImfStructureUrl} from './imf';
+import {buildOecdDataUrl,requestOecd} from './oecd';
 import {buildBisDataUrl,buildBisStructureUrl,getBisDefinition,validateBisKey,formatBisCsv,requestBis} from './bis';
 import {buildEurostatDataUrl,buildEurostatStructureUrl,validateEurostatFilters,formatEurostatJson,requestEurostat} from './eurostat';
 import {buildEiaDataUrl,buildEiaMetadataUrl,validateEiaSelection,formatEiaData,requestEia} from './eia';
 import {buildAbsDataUrl,buildAbsStructureUrl,parseAbsCsv,requestAbs,sdmxDefinition,validateSdmxKey,type SdmxDefinition} from './abs';
-import {attributes,dataSeries,observation,finishResult,type DataResult,type DataSeries} from './result';
+import {attributes,dataSeries,observation,finishResult,stable,type DataResult,type DataSeries} from './result';
 import type {Provider} from './access';
 import type {Retrieval} from './selection';
 import {fetchComtradeData,validateComtradeData,type ComtradeDataParams} from './comtrade';
-import {AccessError} from './access';
+import {AccessError,ValidationError} from './access';
+import {fetchPortwatch,validatePortwatch} from './portwatch';
+import {fetchFaostat,validateFaostat} from './faostat';
 
 export type Keys={FRED_KEY?:string;BLS_KEY?:string;BEA_KEY?:string;EIA_KEY?:string;COMTRADE_KEY?:string};
-function requireKey(key:string|undefined,provider:string):asserts key is string {if(!key)throw new Error(`${provider} API key is not configured.`);}
+function requireKey(key: string | undefined, provider: Provider): asserts key is string {
+  if (!key) throw new AccessError(provider, "missing_key", `${provider}_API_KEY is not configured.`);
+}
+
+function validateIsoDate(value: string, field: string, provider: Provider): void {
+  if (!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(value)) {
+    throw new ValidationError(`Invalid ${field} '${value}'. Use YYYY-MM-DD.`, provider);
+  }
+  const dt = new Date(`${value}T00:00:00Z`);
+  if (!Number.isFinite(+dt) || dt.toISOString().slice(0, 10) !== value) {
+    throw new ValidationError(`Invalid calendar date for ${field}: '${value}'.`, provider);
+  }
+}
+
 function multiplier(a:Record<string,string>):number|null {const value=a.UNIT_MULT??a.SCALE;return value!==undefined&&value!==''?Number(value):null;}
 function applyMetadata(s:DataSeries){
   const a={...s.dimensions,...s.attributes};s.frequency=a.FREQ??a.FREQUENCY??a.freq??s.frequency;
   s.unit=a.UNIT_MEASURE??a.UNIT??a.unit??s.unit;s.unitMultiplier=multiplier(a);
   s.adjustment=a.S_ADJUSTMENT??a.ADJUSTMENT??a.s_adj??a.SEASONAL_ADJUSTMENT??s.adjustment;
-}
-export function parseSdmxCsv(source:Provider,csv:string,url:URL,query:Record<string,unknown>,def:SdmxDefinition,key:string,retrievedAt:string,limit=36):DataResult {
-  const header=parse(csv,{bom:true,to:1})[0] as string[];
-  if(!header?.includes('TIME_PERIOD')||!header.includes('OBS_VALUE')||new Set(header).size!==header.length||!def.dimensions.every(d=>header.includes(d.id)))throw new Error('Invalid SDMX observation columns.');
-  const rows=parse(csv,{columns:true,bom:true,skip_empty_lines:true}) as Record<string,string>[];
-  const dims=def.dimensions.map(d=>d.id),selected=key.split('.').map(k=>k.split('+'));
-  const attrs=header.filter(k=>/^[A-Z][A-Z0-9_]*$/.test(k)&&!dims.includes(k)&&!['TIME_PERIOD','OBS_VALUE','DATAFLOW','STRUCTURE','STRUCTURE_ID','ACTION'].includes(k));
-  const groups=new Map<string,DataSeries>();
-  for(const r of rows){
-    if(dims.some((d,i)=>!selected[i]?.includes(r[d])))throw new Error('Provider returned an unrequested SDMX series.');
-    if(r.DATAFLOW&&r.DATAFLOW!==`${def.agency}:${def.id}(${def.version})`)throw new Error('Provider returned a different SDMX dataflow/version.');
-    const id=dims.map(d=>r[d]).join('.');
-    if(!groups.has(id))groups.set(id,dataSeries(`${def.agency}:${def.id}(${def.version})`,attributes(r,dims),url,{labels:Object.fromEntries(def.dimensions.map(d=>[d.id,d.codes.find(c=>c.code===r[d.id])?.label??r[d.id]])),notes:[def.label,...def.notes]}));
-    groups.get(id)!.observations.push(observation(r.TIME_PERIOD,r.OBS_VALUE,attributes(r,attrs)));
-  }
-  for(const s of groups.values()){
-    const a=s.observations[0]?.attributes??{};
-    for(const k of ['UNIT','UNIT_MEASURE','UNIT_MULT','BASE_PER','BASE_PERIOD'])if(new Set(s.observations.map(o=>o.attributes[k]??'')).size>1)throw new Error(`Inconsistent ${k} within series.`);
-    s.attributes=Object.fromEntries(attrs.filter(k=>!k.startsWith('OBS_')&&a[k]!==undefined&&s.observations.every(o=>o.attributes[k]===a[k])).map(k=>[k,a[k]]));applyMetadata(s);
-  }
-  return finishResult(source,query,[...groups.values()],retrievedAt,limit,['Native provider units and transformations retained; no definition was inferred from the requested tool name.']);
 }
 export function parseFredData(info:any,data:any,a:any,url:URL,retrievedAt:string):DataResult {
   const meta=info.seriess?.[0];if(info.seriess?.length!==1||meta?.id!==a.series_id||!Array.isArray(data.observations)||data.units!==(a.units??'lin'))throw new Error('Missing or unexpected FRED metadata/observations/transformation.');
@@ -125,10 +123,16 @@ export function parseEcbData(data:any,url:URL,p:any,retrievedAt:string):DataResu
 
 export async function fetchStructured(r:Retrieval,keys:Keys,cache:LayeredCache,fresh=false):Promise<DataResult>{
   const a=r.arguments;
+  if(r.tool==='portwatch_get_data'){
+    validatePortwatch(a as any);return cache.getOrCompute(`public:portwatch:v1:${stable(a)}`,3600,()=>fetchPortwatch(cache,a as any),fresh);
+  }
+  if(r.tool==='faostat_get_data'){
+    validateFaostat(a as any);return cache.getOrCompute(`public:faostat:v1:${stable(a)}`,3600,async()=>fetchFaostat(a as any),fresh);
+  }
   if(r.tool==='comtrade_get_data'){
     const params=a as ComtradeDataParams;validateComtradeData(params);
     if(params.access_mode==='authenticated'&&!keys.COMTRADE_KEY)throw new AccessError('COMTRADE','missing_key','Set COMTRADE_API_KEY locally, or explicitly choose preview.');
-    return cache.getOrCompute(`public:comtrade:v1:${JSON.stringify(params)}`,3600,()=>fetchComtradeData(params,keys.COMTRADE_KEY),fresh);
+    return cache.getOrCompute(`public:comtrade:v1:${stable(params)}`,3600,()=>fetchComtradeData(params,keys.COMTRADE_KEY),fresh);
   }
   // Refresh bypasses observation caches, never local budgets/cooldowns. Metadata can be cached.
   const compute=async():Promise<DataResult>=>{
@@ -137,35 +141,119 @@ export async function fetchStructured(r:Retrieval,keys:Keys,cache:LayeredCache,f
       const su=buildAbsStructureUrl(p.datasetId,p.version),xml=await cache.getOrCompute(`abs:structure:v1:${su}`,86400,()=>requestAbs(su)),def=sdmxDefinition(xml,p.datasetId,'ABS',p.version);validateSdmxKey(def,p.seriesKey);
       const url=buildAbsDataUrl({...p,version:def.version}),csv=await requestAbs(url);return parseAbsCsv(csv,url,p,def,new Date().toISOString());
     }
-    if(r.tool==='fred_get_series'){
-      requireKey(keys.FRED_KEY,'FRED');if(!/^[A-Za-z0-9_]{1,100}$/.test(a.series_id)||!Number.isInteger(a.limit??36)||(a.limit??36)<1||(a.limit??36)>5000||!['lin','pc1','pch','ch1','chg'].includes(a.units??'lin'))throw new Error('Invalid FRED parameters.');
-      const url=(endpoint:string)=>{const u=new URL(`https://api.stlouisfed.org/fred/${endpoint}`);u.search=new URLSearchParams({series_id:a.series_id,file_type:'json',api_key:keys.FRED_KEY!}).toString();return u;};
-      const obs=url('series/observations');obs.searchParams.set('units',a.units??'lin');obs.searchParams.set('limit',String(a.limit??36));obs.searchParams.set('sort_order','desc');
-      const [info,data]=await Promise.all([checkedJson(url('series')),checkedJson(obs)]);return parseFredData(info,data,a,new URL(`https://fred.stlouisfed.org/series/${a.series_id}`),new Date().toISOString());
+    if (r.tool === "fred_get_series") {
+      requireKey(keys.FRED_KEY, "FRED");
+      const limit = a.limit ?? 36;
+      const units = a.units ?? "lin";
+      if (!/^[A-Za-z0-9_]{1,100}$/.test(a.series_id) || !Number.isInteger(limit) || limit < 1 || limit > 5000 || !["lin", "pc1", "pch", "ch1", "chg"].includes(units)) {
+        throw new ValidationError("Invalid FRED series_id, units (lin/pc1/pch/ch1/chg) or limit (1-5000).", "FRED");
+      }
+      if (a.start_period) validateIsoDate(a.start_period, "start_period", "FRED");
+      if (a.end_period) validateIsoDate(a.end_period, "end_period", "FRED");
+      if (a.start_period && a.end_period && a.start_period > a.end_period) {
+        throw new ValidationError("start_period must not be after end_period.", "FRED");
+      }
+      const url = (endpoint: string) => {
+        const u = new URL(`https://api.stlouisfed.org/fred/${endpoint}`);
+        u.search = new URLSearchParams({ series_id: a.series_id, file_type: "json", api_key: keys.FRED_KEY! }).toString();
+        return u;
+      };
+      const obs = url("series/observations");
+      obs.searchParams.set("units", units);
+      obs.searchParams.set("limit", String(limit));
+      obs.searchParams.set("sort_order", "desc");
+      if (a.start_period) obs.searchParams.set("observation_start", a.start_period);
+      if (a.end_period) obs.searchParams.set("observation_end", a.end_period);
+
+      // Cache FRED series metadata separately (24h) so refreshes or parameter
+      // changes only spend 1 upstream request instead of 2.
+      const infoPromise = cache.getOrCompute(`fred:meta:v1:${a.series_id}`, 86400, async () => {
+        const res = await checkedJson(url("series"));
+        if (!Array.isArray(res.seriess) || res.seriess.length !== 1 || res.seriess[0]?.id !== a.series_id) {
+          throw new Error("Missing or unexpected FRED series metadata.");
+        }
+        return res;
+      });
+      const [info, data] = await Promise.all([infoPromise, checkedJson(obs)]);
+      return parseFredData(info, data, a, new URL(`https://fred.stlouisfed.org/series/${a.series_id}`), new Date().toISOString());
     }
-    if(r.tool==='bls_get_series'){
-      const y=new Date().getUTCFullYear(),sy=a.start_year??String(y-3),ey=a.end_year??String(y);
-      if(!Array.isArray(a.series_ids)||!a.series_ids.length||a.series_ids.length>50||a.series_ids.some((id:string)=>!/^[A-Za-z0-9]{8,35}$/.test(id))||!/^\d{4}$/.test(sy)||!/^\d{4}$/.test(ey)||Number(sy)>Number(ey))throw new Error('Invalid BLS parameters.');
-      const body={seriesid:a.series_ids,startyear:sy,endyear:ey,calculations:true,catalog:true,...(keys.BLS_KEY?{registrationkey:keys.BLS_KEY}:{})};
-      const data=await checkedJson('https://api.bls.gov/publicAPI/v2/timeseries/data/',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return parseBlsData(data,{...a,start_year:sy,end_year:ey},new Date().toISOString());
+
+    if (r.tool === "bls_get_series") {
+      const y = new Date().getUTCFullYear();
+      const sy = a.start_year ?? String(y - 3);
+      const ey = a.end_year ?? String(y);
+      if (
+        !Array.isArray(a.series_ids) ||
+        !a.series_ids.length ||
+        a.series_ids.length > 50 ||
+        a.series_ids.some((id: string) => !/^[A-Za-z0-9]{8,35}$/.test(id)) ||
+        !/^\d{4}$/.test(sy) ||
+        !/^\d{4}$/.test(ey) ||
+        Number(sy) > Number(ey)
+      ) {
+        throw new ValidationError("Invalid BLS series_ids (1-50 alphanumeric IDs) or start_year/end_year.", "BLS");
+      }
+      // BLS API v2 can reject or omit catalog metadata on JOLTS (JT*) series; match legacy guard.
+      const body = {
+        seriesid: a.series_ids,
+        startyear: sy,
+        endyear: ey,
+        calculations: true,
+        catalog: !a.series_ids.some((id: string) => id.startsWith("JT")),
+        ...(keys.BLS_KEY ? { registrationkey: keys.BLS_KEY } : {}),
+      };
+      const data = await checkedJson("https://api.bls.gov/publicAPI/v2/timeseries/data/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return parseBlsData(data, { ...a, start_year: sy, end_year: ey }, new Date().toISOString());
     }
-    if(r.tool==='bea_get_data'){
-      requireKey(keys.BEA_KEY,'BEA');if(!['NIPA','Regional','GDPbyIndustry'].includes(a.dataset)||!/^[A-Za-z0-9_]{1,100}$/.test(a.table_name)||!['A','Q','M'].includes(a.frequency)||!/^(?:ALL|LAST5|\d{4}(?:,\d{4})*)$/.test(a.year??'LAST5'))throw new Error('Invalid BEA parameters.');
+
+    if (r.tool === "bea_get_data") {
+      requireKey(keys.BEA_KEY, "BEA");
+      if (!["NIPA", "Regional", "GDPbyIndustry"].includes(a.dataset) || !/^[A-Za-z0-9_]{1,100}$/.test(a.table_name) || !["A", "Q", "M"].includes(a.frequency) || !/^(?:ALL|LAST5|\d{4}(?:,\d{4})*)$/.test(a.year ?? "LAST5")) {
+        throw new ValidationError("Invalid BEA dataset, table_name, frequency (A/Q/M) or year.", "BEA");
+      }
       // Existing tool supports TableName/Frequency only for NIPA. Do not pretend it supports the other APIs' required parameters.
-      if(a.dataset!=='NIPA')throw new Error('Regional and GDPbyIndustry require provider-specific parameters not exposed by this tool. Use NIPA; those datasets are not supported by this interface.');
-      const year=(a.year??'LAST5')==='LAST5'?Array.from({length:5},(_,i)=>new Date().getUTCFullYear()-i).join(','):a.year;
-      const url=new URL('https://apps.bea.gov/api/data/');url.search=new URLSearchParams({method:'GetData',DataSetName:a.dataset,TableName:a.table_name,Frequency:a.frequency,Year:year,ResultFormat:'JSON'}).toString();const auth=new URL(url);auth.searchParams.set('UserID',keys.BEA_KEY);
-      return parseBeaData(await checkedJson(auth),{...a,year},url,new Date().toISOString());
+      if (a.dataset !== "NIPA") {
+        throw new ValidationError(
+          "Regional and GDPbyIndustry require provider-specific parameters not exposed by this tool. Use NIPA; those datasets are not supported by this interface.",
+          "BEA",
+        );
+      }
+      const year = (a.year ?? "LAST5") === "LAST5" ? Array.from({ length: 5 }, (_, i) => new Date().getUTCFullYear() - i).join(",") : a.year;
+      const url = new URL("https://apps.bea.gov/api/data/");
+      url.search = new URLSearchParams({ method: "GetData", DataSetName: a.dataset, TableName: a.table_name, Frequency: a.frequency, Year: year, ResultFormat: "JSON" }).toString();
+      const auth = new URL(url);
+      auth.searchParams.set("UserID", keys.BEA_KEY);
+      return parseBeaData(await checkedJson(auth), { ...a, year }, url, new Date().toISOString());
     }
+
     if(r.tool==='imf_get_data'||r.tool==='oecd_get_data'){
       const oecd=r.tool==='oecd_get_data',p={datasetId:a.dataset_id,databaseId:a.database_id,space:a.space,version:a.version,seriesKey:a.series_key,countryCodes:a.country_codes,indicator:a.indicator,frequency:a.frequency,startPeriod:a.start_period,endPeriod:a.end_period,limit:a.limit};
-      const url=oecd?buildOecdDataUrl(p):buildImfDataUrl(p),flow=url.pathname.split('/data/')[1].split('/')[0].split(','),key=url.pathname.split('/').at(-1)!;
-      const su=oecd?buildOecdStructureUrl(a.dataset_id,a.version,a.space):new URL(`https://api.imf.org/external/sdmx/2.1/dataflow/${flow[0]}/${flow[1]}/latest?references=all`);
-      const xml=await cache.getOrCompute(`structured:definition:v1:${su}`,86400,async()=>oecd?requestOecd(su,true):(await(await fetchRetry(su,{headers:{Accept:'application/vnd.sdmx.structure+xml;version=2.1'}})).text()));
+      if(oecd){
+        buildOecdDataUrl(p); // Reject unbounded/invalid selections before metadata I/O.
+        const def=await getOecdDefinition(cache,a.dataset_id,a.version,a.space);validateSdmxKey(def,p.seriesKey);
+        const url=buildOecdDataUrl({...p,version:def.version});
+        return oecdStages.run(async()=>{
+          const csv=await phase('oecd.data.download',()=>requestOecd(url));
+          const retrievedAt=new Date().toISOString();
+          return phase('oecd.data.parse',()=>parseOecdJob<DataResult>({kind:'data',csv,definition:def,url:String(url),
+            query:a,key:p.seriesKey,limit:a.limit??36,retrievedAt}));
+        });
+      }
+      const url=buildImfDataUrl(p),flow=url.pathname.split('/data/')[1].split('/')[0].split(','),key=url.pathname.split('/').at(-1)!;
+      const su=buildImfStructureUrl(flow[0]+":"+flow[1]);
+      const xml=await cache.getOrCompute("imf:structure:v2:"+su,86400,async()=>{
+        const text=await requestImf(su,true);
+        sdmxDefinition(text,flow[1],flow[0],a.version);
+        return text;
+      });
       const def=sdmxDefinition(xml,flow[1],flow[0],a.version);validateSdmxKey(def,key);
-      const csv=oecd?await requestOecd(url):await(await fetchRetry(url,{headers:{Accept:'application/vnd.sdmx.data+csv;version=2.0.0'}})).text();
-      if(oecd)formatOecdCsv(csv,url,a.limit);else formatImfCsv(csv,url,a.limit);
-      return parseSdmxCsv(oecd?'OECD':'IMF',csv,url,a,def,key,new Date().toISOString(),a.limit??36);
+      const csv=await requestImf(url,false);
+      formatImfCsv(csv,url,a.limit);
+      return parseSdmxCsv('IMF',csv,url,a,def,key,new Date().toISOString(),a.limit??36);
     }
     if(r.tool==='bis_get_data'){
       const p={datasetId:a.dataset_id,version:a.version,seriesKey:a.series_key,startPeriod:a.start_period,endPeriod:a.end_period,limit:a.limit};buildBisDataUrl(p);
@@ -192,5 +280,5 @@ export async function fetchStructured(r:Retrieval,keys:Keys,cache:LayeredCache,f
     throw new Error('Unsupported structured data tool.');
   };
   const ttl=r.tool==='fred_get_series'?900:3600;
-  return cache.getOrCompute(`public:data:v1:${JSON.stringify(r)}:${r.tool==='bea_get_data'||r.tool==='bls_get_series'||r.tool==='worldbank_get_data'?new Date().getUTCFullYear():''}`,ttl,compute,fresh);
+  return cache.getOrCompute(`public:data:v1:${stable(r)}:${r.tool==='bea_get_data'||r.tool==='bls_get_series'||r.tool==='worldbank_get_data'?new Date().getUTCFullYear():''}`,ttl,compute,fresh);
 }
