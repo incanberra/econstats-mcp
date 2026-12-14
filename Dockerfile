@@ -21,6 +21,8 @@ COPY --from=dependencies --chown=bun:bun /app/node_modules ./node_modules
 COPY --from=faostat --chown=bun:bun /app/faostat-data ./faostat-data
 COPY --chown=bun:bun package.json ./
 COPY --chown=bun:bun src ./src
+ARG NF_GIT_SHA
+ENV ECONSTATS_BUILD_SHA=$NF_GIT_SHA
 USER bun
 EXPOSE 3000
 CMD ["bun", "--smol", "src/index.ts"]

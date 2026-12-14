@@ -122,3 +122,21 @@ test('historical OECD verification sends both dates and does not request latest 
  const e=await selectionEvidence({tool:'oecd_get_data',arguments:{dataset_id:'OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL',series_key:'USA.M.N.CPI.PA._T.N.GY',start_period:'2020-01',end_period:'2020-01',limit:1}},{},createLayeredCache());
  expect(seen!.searchParams.get('startPeriod')).toBe('2020-01');expect(seen!.searchParams.get('endPeriod')).toBe('2020-01');expect(seen!.searchParams.has('lastNObservations')).toBe(false);expect(e.observations[0].period).toBe('2020-01');
 });
+
+test('Australian quarterly GDP refreshes observations within a historical window and reuses metadata',async()=>{
+  const xml=await Bun.file(import.meta.dir+'/fixtures/abs/ANA_AGG-structure.xml').text();
+  const csv=await Bun.file(import.meta.dir+'/fixtures/abs/ANA_AGG-M2.GPM.20.AUS.Q.csv').text();
+  let metadata=0, data=0;
+  globalThis.fetch=(async(input:any)=>{
+    if(!String(input).includes('/data/')){metadata++;return new Response(xml);}
+    return new Response(++data===1?csv:csv.replace('2026-Q2,0.4','2026-Q2,0.6'));
+  }) as any;
+  const cache=createLayeredCache();
+  const request={tool:'abs_get_data' as const,arguments:{dataset_id:'ANA_AGG',series_key:'M2.GPM.20.AUS.Q',start_period:'2025-Q3',end_period:'2026-Q2'}};
+  const latest=async(fresh=false)=>(await selectionEvidence(request,{},cache,{},fresh)).observations.find(o=>o.period==='2026-Q2')?.value;
+  expect(await latest()).toBe(0.4);
+  expect(await latest()).toBe(0.4);
+  expect(await latest(true)).toBe(0.6);
+  expect(await latest()).toBe(0.6);
+  expect({metadata,data}).toEqual({metadata:1,data:2});
+});

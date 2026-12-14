@@ -298,3 +298,19 @@ test("explicit space reaches both structured metadata and observations without s
   for(const space of ['public','sti-public'])await fetchStructured({tool:'oecd_get_data',arguments:{dataset_id:tivaId,version:'1.1',space,series_key:'AUS.A',start_period:'2020',end_period:'2021'}},{},cache);
   expect(calls.length).toBe(4);expect(calls.slice(0,2).every(u=>u.startsWith('/public/'))).toBe(true);expect(calls.slice(2).every(u=>u.startsWith('/sti-public/'))).toBe(true);
 });
+
+test("oecd_get_structure and structured oecd_get_data share one structure XML download", async () => {
+  let structureCalls = 0, dataCalls = 0;
+  globalThis.fetch = (async input => {
+    const u = String(input);
+    if (u.includes('/dataflow/')) { structureCalls++; return new Response(tivaXml); }
+    dataCalls++;
+    return new Response(tivaCsv);
+  }) as typeof fetch;
+  const client = new EconStatsCoreClient({}, new LayeredCache(new MemoryCacheBackend()));
+  expect(await client.oecdGetStructure(tivaId, '1.1')).toContain('REF_AREA.FREQ');
+  const res = await client.getStructuredData({ tool: 'oecd_get_data', arguments: { dataset_id: tivaId, version: '1.1', series_key: 'AUS.A', start_period: '2020', end_period: '2021' } });
+  expect(res.series[0].observations.length).toBe(2);
+  expect(structureCalls).toBe(1);
+  expect(dataCalls).toBe(1);
+});

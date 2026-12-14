@@ -1,9 +1,13 @@
 param(
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9a-fA-F]{40}$')]
+    [string]$Commit,
+    [switch]$BuildFaostat,
     [string]$InstallPath = (Join-Path $env:USERPROFILE '.codex\mcp\econstats'),
     [string]$BunPath = (Join-Path $env:USERPROFILE '.bun\bin\bun.exe')
 )
 $ErrorActionPreference = 'Stop'
-$branch = 'main'
+$Commit = $Commit.ToLowerInvariant()
 $installDirectory = (Resolve-Path -LiteralPath $InstallPath).Path
 if (-not (Test-Path -LiteralPath $BunPath -PathType Leaf)) { throw 'Bun executable not found.' }
 function Invoke-InstallGit {
@@ -21,29 +25,44 @@ if ($dirty) { throw 'The installation has tracked local changes. Preserve or com
 $envPath = Join-Path $installDirectory '.env'
 $hadEnv = Test-Path -LiteralPath $envPath -PathType Leaf
 $envHashBefore = if ($hadEnv) { (Get-FileHash -LiteralPath $envPath -Algorithm SHA256).Hash } else { $null }
+$previous = (Invoke-InstallGit -GitArgs @('rev-parse','HEAD')).Trim()
+$previousBranch = Invoke-InstallGit -GitArgs @('branch','--show-current')
+Invoke-InstallGit -GitArgs @('fetch','origin','refs/heads/main:refs/remotes/origin/main') | Out-Null
+& git -C $installDirectory merge-base --is-ancestor $Commit refs/remotes/origin/main
+if ($LASTEXITCODE -ne 0) { throw 'The requested commit is not on the expected main branch.' }
+$changed = $false
 try {
-    Invoke-InstallGit -GitArgs @('fetch','origin',"refs/heads/${branch}:refs/remotes/origin/${branch}") | Out-Null
-    $remoteCommit = (Invoke-InstallGit -GitArgs @('rev-parse',"refs/remotes/origin/$branch")).Trim()
-    & git -C $installDirectory show-ref --verify --quiet "refs/heads/$branch"
-    $branchExists = $LASTEXITCODE -eq 0
-    if ($branchExists) {
-        Invoke-InstallGit -GitArgs @('switch',$branch) | Out-Null
-        Invoke-InstallGit -GitArgs @('merge','--ff-only',"refs/remotes/origin/$branch") | Out-Null
-    } else {
-        Invoke-InstallGit -GitArgs @('switch','--create',$branch,'--track',"origin/$branch") | Out-Null
+    if ($previous -ne $Commit) {
+        Write-Host "Keeping the previous revision $previous on its existing branch."
+        Invoke-InstallGit -GitArgs @('switch','--detach',$Commit) | Out-Null
+        $changed = $true
     }
     $installedCommit = (Invoke-InstallGit -GitArgs @('rev-parse','HEAD')).Trim()
-    if ($installedCommit -ne $remoteCommit) { throw 'Installed branch has additional local commits. No reset was attempted.' }
+    if ($installedCommit -ne $Commit) { throw 'Installed commit does not match the release.' }
     Push-Location -LiteralPath $installDirectory
     try {
         & $BunPath install --frozen-lockfile --ignore-scripts
         if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
-        & $BunPath run typecheck
+        & $BunPath --no-env-file run typecheck
         if ($LASTEXITCODE -ne 0) { throw 'Type checking failed.' }
-        & $BunPath test
+        & $BunPath --no-env-file test
         if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed.' }
     } finally { Pop-Location }
-
+} catch {
+    if ($changed) {
+        Write-Warning "Validation failed. Restoring $previous."
+        if ($previousBranch) {
+            Invoke-InstallGit -GitArgs @('switch',$previousBranch) | Out-Null
+        } else {
+            Invoke-InstallGit -GitArgs @('switch','--detach',$previous) | Out-Null
+        }
+        Push-Location -LiteralPath $installDirectory
+        try {
+            & $BunPath install --frozen-lockfile --ignore-scripts
+            if ($LASTEXITCODE -ne 0) { throw 'Prior checkout restored but dependency restore failed.' }
+        } finally { Pop-Location }
+    }
+    throw
 } finally {
     $hasEnvAfter = Test-Path -LiteralPath $envPath -PathType Leaf
     if ($hasEnvAfter -ne $hadEnv) { throw 'Credential-file presence changed; inspect the installation before continuing.' }
@@ -51,4 +70,11 @@ try {
         throw 'Credential file changed; inspect the installation before continuing. No credential values were displayed.'
     }
 }
-Write-Host "Updated EconStats to $installedCommit on $branch. Restart or reconnect Codex to load the updated tools."
+Write-Host "Updated EconStats to $installedCommit. Restart or reconnect Codex to load the updated tools."
+if ($BuildFaostat) {
+    Push-Location -LiteralPath $installDirectory
+    try {
+        & $BunPath --no-env-file run build:faostat
+        if ($LASTEXITCODE -ne 0) { throw 'Server installed. FAOSTAT snapshot build failed. Retry with bun run build:faostat.' }
+    } finally { Pop-Location }
+}

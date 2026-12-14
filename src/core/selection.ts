@@ -1,7 +1,7 @@
 import iso from "i18n-iso-countries";
 import {DISCOVERY_MEASURES,discoveryCandidates} from './selection-discovery';
 import {selectionPeriod,periodBoundary,requestedPeriods,dateRetrieval} from './selection-periods';
-import {AccessError} from "./access";
+import {AccessError,ValidationError} from "./access";
 import {type SeriesEvidence,finishEvidence,comparisonSignature,expectedAdjustment,expectedTransformation,VerificationError,requireEvidence as check} from "./evidence";
 
 export const SOURCES = ["FRED","BLS","BEA","IMF","OECD","EUROSTAT","BIS","ECB","WORLD_BANK","EIA","ABS","COMTRADE","FAOSTAT","PORTWATCH"] as const;
@@ -16,6 +16,7 @@ export interface SelectionParams {
   preferredSource?: Source;
   observations?: number;
   verify?: boolean;
+  fresh?: boolean;
   maxAgeDays?: number;
   startPeriod?:string;
   endPeriod?:string;
@@ -36,43 +37,43 @@ export interface Candidate {
 }
 const european = new Set("AUT BEL BGR HRV CYP CZE DNK EST FIN FRA DEU GRC HUN IRL ITA LVA LTU LUX MLT NLD POL PRT ROU SVK SVN ESP SWE ISL NOR CHE".split(" "));
 export function normaliseSelection(params: SelectionParams) {
-  if (!MEASURES.includes(params.measure)) throw new Error("Unsupported measure. Select an exact measure from the tool schema; do not infer CPIH/HICP or growth conventions.");
+  if (!MEASURES.includes(params.measure)) throw new ValidationError("Unsupported measure. Select an exact measure from the tool schema; do not infer CPIH/HICP or growth conventions.");
   const shipping=/^port_|^chokepoint_|^vessel_/.test(params.measure);
-  if (!Array.isArray(params.countries)||(!shipping&&!params.countries.length)||params.countries.length>5) throw new Error("Specify 1–5 countries using ISO2/ISO3 codes, or EA for the euro area.");
+  if (!Array.isArray(params.countries)||(!shipping&&!params.countries.length)||params.countries.length>5) throw new ValidationError("Specify 1–5 countries using ISO2/ISO3 codes, or EA for the euro area.");
   const countries = [...new Set(params.countries.map(code=>{
     const c=code.toUpperCase();if(c==="EA")return c;
     const result=c.length===2 ? iso.alpha2ToAlpha3(c) : iso.isValid(c) ? c : undefined;
-    if(!result)throw new Error(`Unknown country code ${code}. Use ISO codes, e.g. US/USA, GB/GBR.`);
+    if(!result)throw new ValidationError(`Unknown country code ${code}. Use ISO codes, e.g. US/USA, GB/GBR.`);
     return result;
   }))];
   let n=params.observations??12;
-  if(!Number.isInteger(n)||n<1||n>120)throw new Error("observations must be 1–120 per country.");
-  if(params.maxAgeDays!==undefined&&(!Number.isInteger(params.maxAgeDays)||params.maxAgeDays<0))throw new Error("max_age_days must be a nonnegative integer.");
-  if(params.preferredSource&&!SOURCES.includes(params.preferredSource))throw new Error("Unknown preferred source.");
-  if(params.frequency&&!["daily","weekly","monthly","quarterly","annual"].includes(params.frequency))throw new Error("Unknown frequency.");
-  if(params.purpose&&!['latest','comparison','release'].includes(params.purpose))throw new Error('Unknown purpose.');
+  if(!Number.isInteger(n)||n<1||n>120)throw new ValidationError("observations must be 1–120 per country.");
+  if(params.maxAgeDays!==undefined&&(!Number.isInteger(params.maxAgeDays)||params.maxAgeDays<0))throw new ValidationError("max_age_days must be a nonnegative integer.");
+  if(params.preferredSource&&!SOURCES.includes(params.preferredSource))throw new ValidationError("Unknown preferred source.");
+  if(params.frequency&&!["daily","weekly","monthly","quarterly","annual"].includes(params.frequency))throw new ValidationError("Unknown frequency.");
+  if(params.purpose&&!['latest','comparison','release'].includes(params.purpose))throw new ValidationError('Unknown purpose.');
   const defaultFrequency=shipping?'daily':/merchandise|value_added|agricultural|food_supply|fertiliser/.test(params.measure)?'annual':/gdp_growth|gdp_level|credit|debt_service|bank_claims|house_prices/.test(params.measure)?'quarterly':/population|capita/.test(params.measure)?'annual':params.measure==='ecb_deposit_rate'?'daily':'monthly';
   const frequency=params.frequency??defaultFrequency;
   const startPeriod=selectionPeriod(params.startPeriod,frequency),endPeriod=selectionPeriod(params.endPeriod,frequency,true);
-  if(startPeriod&&endPeriod&&periodBoundary(startPeriod)>periodBoundary(endPeriod,true))throw new Error('start_period must not be after end_period.');
+  if(startPeriod&&endPeriod&&periodBoundary(startPeriod)>periodBoundary(endPeriod,true))throw new ValidationError('start_period must not be after end_period.');
   const discoveryOnly=(DISCOVERY_MEASURES as readonly string[]).includes(params.measure);
-  if(discoveryOnly&&!(shipping?frequency==='daily':params.measure.startsWith('merchandise_')?['annual','monthly'].includes(frequency):frequency==='annual'))throw new Error('This measure does not support the requested frequency: shipping is daily, merchandise trade monthly/annual, TiVA and agriculture annual.');
-  if(discoveryOnly&&countries.includes('EA'))throw new Error('Use explicit national country codes for trade, TiVA, agriculture and shipping.');
+  if(discoveryOnly&&!(shipping?frequency==='daily':params.measure.startsWith('merchandise_')?['annual','monthly'].includes(frequency):frequency==='annual'))throw new ValidationError('This measure does not support the requested frequency: shipping is daily, merchandise trade monthly/annual, TiVA and agriculture annual.');
+  if(discoveryOnly&&countries.includes('EA'))throw new ValidationError('Use explicit national country codes for trade, TiVA, agriculture and shipping.');
   const requiredPeriods=!discoveryOnly&&params.observations===undefined?requestedPeriods(startPeriod,endPeriod,frequency):undefined;
   if(requiredPeriods)n=requiredPeriods.length;
-  if(params.partnerCountries&&(!Array.isArray(params.partnerCountries)||params.partnerCountries.length<1||params.partnerCountries.length>5))throw new Error('Specify 1–5 partner countries.');
-  const partnerCountries=params.partnerCountries?.map(c=>{const upper=c.toUpperCase();if(upper==='WLD')return upper;const code=upper.length===2?iso.alpha2ToAlpha3(upper):iso.isValid(upper)?upper:undefined;if(!code)throw new Error('Unknown partner country.');return code;});
-  for(const value of [params.productQuery,params.industryQuery,params.locationQuery])if(value!==undefined&&(typeof value!=='string'||!value.trim()||value.length>200))throw new Error('Discovery filters must contain 1–200 characters.');
-  if(params.classification&&!/^H[0-6]$/.test(params.classification))throw new Error('Pin an HS edition H0–H6.');
-  if(params.productCodes&&(!params.productCodes.length||params.productCodes.length>10||params.productCodes.some(c=>!/^(TOTAL|\d{2}|\d{4}|\d{6})$/.test(c))))throw new Error('Use 1–10 exact HS product codes.');
-  if(params.locationType&&!['ports','chokepoints'].includes(params.locationType))throw new Error('Unknown location type.');
-  if(params.locationType==='chokepoints'&&/^port_/.test(params.measure)||params.locationType==='ports'&&params.measure==='chokepoint_capacity')throw new Error('Location type conflicts with the requested measure.');
-  if((params.partnerCountries||params.productCodes||params.productQuery||params.classification||params.industryQuery||params.locationQuery||params.locationType)&&!discoveryOnly)throw new Error('These dimension filters apply to trade, TiVA, agriculture or shipping measures.');
-  if((params.productCodes||params.classification)&&!params.measure.startsWith('merchandise_'))throw new Error('HS codes and editions apply only to merchandise trade.');
-  if(params.industryQuery&&!params.measure.includes('value_added'))throw new Error('Industry filters apply to TiVA measures.');
-  if((params.locationQuery||params.locationType)&&!shipping)throw new Error('Location filters apply to shipping measures.');
-  if(params.partnerCountries&&!/merchandise|value_added/.test(params.measure))throw new Error('Partner filters apply to trade and TiVA measures.');
-  if(params.productQuery&&!/merchandise|agricultural|food_supply|fertiliser/.test(params.measure))throw new Error('Product filters apply to merchandise trade and agriculture.');
+  if(params.partnerCountries&&(!Array.isArray(params.partnerCountries)||params.partnerCountries.length<1||params.partnerCountries.length>5))throw new ValidationError('Specify 1–5 partner countries.');
+  const partnerCountries=params.partnerCountries?.map(c=>{const upper=c.toUpperCase();if(upper==='WLD')return upper;const code=upper.length===2?iso.alpha2ToAlpha3(upper):iso.isValid(upper)?upper:undefined;if(!code)throw new ValidationError('Unknown partner country.');return code;});
+  for(const value of [params.productQuery,params.industryQuery,params.locationQuery])if(value!==undefined&&(typeof value!=='string'||!value.trim()||value.length>200))throw new ValidationError('Discovery filters must contain 1–200 characters.');
+  if(params.classification&&!/^H[0-6]$/.test(params.classification))throw new ValidationError('Pin an HS edition H0–H6.');
+  if(params.productCodes&&(!params.productCodes.length||params.productCodes.length>10||params.productCodes.some(c=>!/^(TOTAL|\d{2}|\d{4}|\d{6})$/.test(c))))throw new ValidationError('Use 1–10 exact HS product codes.');
+  if(params.locationType&&!['ports','chokepoints'].includes(params.locationType))throw new ValidationError('Unknown location type.');
+  if(params.locationType==='chokepoints'&&/^port_/.test(params.measure)||params.locationType==='ports'&&params.measure==='chokepoint_capacity')throw new ValidationError('Location type conflicts with the requested measure.');
+  if((params.partnerCountries||params.productCodes||params.productQuery||params.classification||params.industryQuery||params.locationQuery||params.locationType)&&!discoveryOnly)throw new ValidationError('These dimension filters apply to trade, TiVA, agriculture or shipping measures.');
+  if((params.productCodes||params.classification)&&!params.measure.startsWith('merchandise_'))throw new ValidationError('HS codes and editions apply only to merchandise trade.');
+  if(params.industryQuery&&!params.measure.includes('value_added'))throw new ValidationError('Industry filters apply to TiVA measures.');
+  if((params.locationQuery||params.locationType)&&!shipping)throw new ValidationError('Location filters apply to shipping measures.');
+  if(params.partnerCountries&&!/merchandise|value_added/.test(params.measure))throw new ValidationError('Partner filters apply to trade and TiVA measures.');
+  if(params.productQuery&&!/merchandise|agricultural|food_supply|fertiliser/.test(params.measure))throw new ValidationError('Product filters apply to merchandise trade and agriculture.');
   return {...params,countries,partnerCountries,startPeriod,endPeriod,requiredPeriods,observations:n,frequency,purpose:params.purpose??(countries.length>1?'comparison':'latest'),verify:params.verify??true};
 }
 export function rankSources(input: SelectionParams, configured: Partial<Record<Source,boolean>> = {}) {

@@ -6,7 +6,7 @@ import {RequestGovernor,providerFetch,accessGovernor,AccessError} from "../src/c
 import {FileCacheBackend,LayeredCache,MemoryCacheBackend} from "../src/core/cache";
 import {connectionHealth} from "../src/core/health";
 import {checkedJson} from "../src/core/legacy";
-import {fetchRetry} from '../src/core/http';
+import {fetchRetry,readBoundedText} from '../src/core/http';
 const originalFetch=globalThis.fetch;afterEach(()=>{globalThis.fetch=originalFetch;});
 
 test('shared fetch preserves caller cancellation after response headers arrive',async()=>{
@@ -103,4 +103,61 @@ test("a persistent-cache hit retains remaining expiry when promoted to memory",a
  const memory={get:async()=>null,set:async(_k:string,_v:any,ttl:number)=>{savedTtl=ttl;}};
  const disk={get:async()=>"cached",set:async()=>{},getEntry:async()=>({value:"cached",ttlSeconds:2})};
  const cache=new LayeredCache(memory,disk);expect(await cache.getOrCompute("data",1000,async()=>"new")).toBe("cached");expect(savedTtl).toBe(2);
+});
+
+test("MemoryCacheBackend enforces LRU eviction ceiling and preserves recently read keys",async()=>{
+ const mem=new MemoryCacheBackend(2);
+ await mem.set("a",1,60);await mem.set("b",2,60);
+ // Touch 'a' so 'b' becomes least-recently-used
+ expect(await mem.get("a")).toBe(1);
+ await mem.set("c",3,60);
+ expect(mem.size).toBe(2);
+ expect(await mem.get("a")).toBe(1);
+ expect(await mem.get("b")).toBeNull();
+ expect(await mem.get("c")).toBe(3);
+});
+
+test("FileCacheBackend.prune removes expired/corrupt files and enforces maxFiles",async()=>{
+ const dir=await mkdtemp(join(tmpdir(),"econstats-prune-"));let now=10_000;
+ const disk=new FileCacheBackend(dir,()=>now,2,999_999);
+ await disk.set("expired",1,1);
+ await disk.set("live1",2,100);
+ await disk.set("live2",3,100);
+ await disk.set("live3",4,100);
+ await writeFile(join(dir,"0".repeat(64)+".json"),"{broken");
+ now=20_000;
+ const res=await disk.prune();
+ expect(res.removed).toBeGreaterThanOrEqual(3);
+ expect((await readdir(dir)).filter(f=>f.endsWith(".json")).length).toBe(2);
+});
+
+test("LayeredCache fresh=true never coalesces onto an in-flight non-refresh L2 read",async()=>{
+ let releaseDisk!:()=>void;
+ const gate=new Promise<void>(r=>{releaseDisk=r;});
+ const disk={
+  get:async()=>null,
+  set:async()=>{},
+  getEntry:async()=>{await gate;return {value:"stale-disk",ttlSeconds:60};},
+ };
+ const cache=new LayeredCache(new MemoryCacheBackend(),disk);
+ const stalePromise=cache.getOrCompute("series",60,async()=>"should-not-compute",false);
+ const freshPromise=cache.getOrCompute("series",60,async()=>"fresh-upstream",true);
+ releaseDisk();
+ expect(await stalePromise).toBe("stale-disk");
+ expect(await freshPromise).toBe("fresh-upstream");
+});
+
+test("readBoundedText aborts oversized streams early without buffering entire body",async()=>{
+ let chunksRead=0,cancelled=false;
+ const stream=new ReadableStream<Uint8Array>({
+  pull(controller){
+   chunksRead++;
+   controller.enqueue(new Uint8Array(1000).fill(65));
+  },
+  cancel(){cancelled=true;},
+ });
+ const res=new Response(stream);
+ await expect(readBoundedText(res,2500,"OECD")).rejects.toThrow("exceeds");
+ expect(chunksRead).toBe(3);
+ expect(cancelled).toBe(true);
 });

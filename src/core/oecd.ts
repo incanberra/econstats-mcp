@@ -1,6 +1,6 @@
 import {rankCatalogue} from './catalogue-search';
 import { parse } from "csv-parse/sync";
-import {providerFetch, AccessError, accessGovernor} from "./access";
+import {providerFetch, AccessError, ValidationError, accessGovernor} from "./access";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import {checkCancelled,requestSignal} from './request-context';
 import type {SdmxDefinition} from './abs';
@@ -9,7 +9,7 @@ export const OECD_SPACES = ["public", "sti-public"] as const;
 export type OecdSpace = typeof OECD_SPACES[number];
 
 export function resolveOecdSpace(datasetId?: string, space?: OecdSpace): OecdSpace {
-  if (space !== undefined && !OECD_SPACES.includes(space)) throw new Error("Invalid OECD space. Use public or sti-public.");
+  if (space !== undefined && !OECD_SPACES.includes(space)) throw new ValidationError("Invalid OECD space. Use public or sti-public.");
   // TiVA dataflows can appear in the public catalogue but their retrieval service is separate.
   return space ?? (datasetId?.split(",")[1]?.startsWith("DSD_TIVA_") ? "sti-public" : "public");
 }
@@ -31,9 +31,9 @@ export interface OecdDataParams {
 
 function dataset(datasetId: string, version = "latest") {
   if (!/^OECD(?:\.[A-Z0-9_]+)*,[A-Z0-9_]+(?:@[A-Z0-9_]+)?$/.test(datasetId)) {
-    throw new Error("Invalid dataset_id. Use the agency,dataset returned by oecd_list_datasets, e.g. OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL.");
+    throw new ValidationError("Invalid dataset_id. Use the agency,dataset returned by oecd_list_datasets, e.g. OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL.");
   }
-  if (!/^(?:latest|\d+(?:\.\d+){0,2})$/.test(version)) throw new Error("Invalid OECD version. Use latest or the version returned by dataset discovery.");
+  if (!/^(?:latest|\d+(?:\.\d+){0,2})$/.test(version)) throw new ValidationError("Invalid OECD version. Use latest or the version returned by dataset discovery.");
   const [agency, id] = datasetId.split(",");
   return { agency, id, version };
 }
@@ -47,22 +47,22 @@ export function buildOecdDataUrl(params: OecdDataParams): URL {
   const d = dataset(params.datasetId, params.version);
   const space = resolveOecdSpace(params.datasetId, params.space);
   if ((space === "sti-public" || d.id.startsWith("DSD_TIVA_")) && (!params.startPeriod || !params.endPeriod)) {
-    throw new Error("OECD TiVA (sti-public) requires both start_period and end_period. Latest-observation query parameters are blocked by OECD.");
+    throw new ValidationError("OECD TiVA (sti-public) requires both start_period and end_period. Latest-observation query parameters are blocked by OECD.");
   }
   if (params.seriesKey.length > 1000 || !/^[A-Z0-9_-]+(?:\+[A-Z0-9_-]+)*(?:\.[A-Z0-9_-]+(?:\+[A-Z0-9_-]+)*)+$/.test(params.seriesKey)) {
-    throw new Error("Invalid series_key. Specify every dimension explicitly, separated by dots; combine codes with +. Wildcards and all are not supported. Inspect oecd_get_structure first.");
+    throw new ValidationError("Invalid series_key. Specify every dimension explicitly, separated by dots; combine codes with +. Wildcards and all are not supported. Inspect oecd_get_structure first.");
   }
   const combinations = params.seriesKey.split(".").reduce((n, part) => n * new Set(part.split("+")).size, 1);
-  if (combinations > 50) throw new Error("Selection exceeds 50 series. Narrow the dimension codes.");
+  if (combinations > 50) throw new ValidationError("Selection exceeds 50 series. Narrow the dimension codes.");
   const limit = params.limit ?? 36;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 120) throw new Error("limit must be an integer from 1 to 120.");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 120) throw new ValidationError("limit must be an integer from 1 to 120.");
   for (const period of [params.startPeriod, params.endPeriod]) {
     if (period && !/^\d{4}(?:-(?:0[1-9]|1[0-2]|M(?:0[1-9]|1[0-2])|Q[1-4]|S[12]))?$/.test(period)) {
-      throw new Error("Invalid period. Use YYYY, YYYY-MM, YYYY-Mmm, YYYY-Qq, or YYYY-Ss.");
+      throw new ValidationError("Invalid period. Use YYYY, YYYY-MM, YYYY-Mmm, YYYY-Qq, or YYYY-Ss.");
     }
   }
   const periodOrder = (p: string) => p.replace("-M", "-").replace(/-Q([1-4])/, (_, q) => `-${String(Number(q)*3).padStart(2,"0")}`).replace(/-S([12])/, (_, s) => `-${String(Number(s)*6).padStart(2,"0")}`);
-  if (params.startPeriod && params.endPeriod && periodOrder(params.startPeriod) > periodOrder(params.endPeriod)) throw new Error("start_period must not be after end_period.");
+  if (params.startPeriod && params.endPeriod && periodOrder(params.startPeriod) > periodOrder(params.endPeriod)) throw new ValidationError("start_period must not be after end_period.");
   // The data endpoint uses an omitted version for latest; literal "latest" is rejected.
   const flowRef = `${d.agency},${d.id}${d.version === "latest" ? "" : `,${d.version}`}`;
   const url = new URL(`${baseUrl(space)}/data/${flowRef}/${params.seriesKey}`);

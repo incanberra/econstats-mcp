@@ -55,3 +55,16 @@ test('cancelling a queued OECD stage cannot overlap the next stage with the acti
   await tick();expect(secondStarted).toBe(false);expect(thirdStarted).toBe(false);
   release();await first;await third;expect(thirdStarted).toBe(true);
 });
+
+test('a refresh bypasses a pending read, coalesces refreshes and wins when the old read finishes last',async()=>{
+  const cache=new LayeredCache(new MemoryCacheBackend());
+  let finish!:(n:number)=>void;
+  const stale=cache.getOrCompute('series',60,()=>new Promise<number>(resolve=>finish=resolve));
+  await tick();
+  const fresh=cache.getOrCompute('series',60,async()=>2,true);
+  const concurrent=cache.getOrCompute('series',60,async()=>3,true);
+  expect(await Promise.all([fresh,concurrent])).toEqual([2,2]);
+  finish(1);
+  expect(await stale).toBe(1);
+  expect(await cache.getOrCompute('series',60,async()=>4)).toBe(2);
+});

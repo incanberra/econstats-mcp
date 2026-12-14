@@ -9,6 +9,17 @@ export type AccessKind="healthy"|"missing_key"|"rejected_key"|"rate_limited"|"bu
 export class AccessError extends Error {
   constructor(public provider:Provider,public kind:AccessKind,message:string){super(`${provider==="EUROSTAT"?"Eurostat":provider==="WORLD_BANK"?"World Bank":provider} ${kind.replaceAll("_"," ")}: ${message}`);}
 }
+/**
+ * Deterministic, credential-free local input or parameter validation failure.
+ * Surfaced directly to MCP callers so corrective instructions are preserved
+ * without risking upstream body or secret leakage.
+ */
+export class ValidationError extends Error {
+  constructor(message: string, public provider?: Provider) {
+    super(provider ? `${provider === "EUROSTAT" ? "Eurostat" : provider === "WORLD_BANK" ? "World Bank" : provider} error: ${message}` : message);
+    this.name = "ValidationError";
+  }
+}
 type State={started:number;used:number;blockedUntil:number;status:AccessKind;checkedAt?:string;lastSuccess?:string;httpStatus?:number};
 export function providerFor(url:URL):Provider {
   const hosts:Record<string,Provider>={"api.stlouisfed.org":"FRED","api.bls.gov":"BLS","apps.bea.gov":"BEA","api.imf.org":"IMF","sdmx.oecd.org":"OECD","ec.europa.eu":"EUROSTAT","stats.bis.org":"BIS","api.eia.gov":"EIA","api.worldbank.org":"WORLD_BANK","data-api.ecb.europa.eu":"ECB"};
@@ -83,5 +94,5 @@ export async function providerFetch(input:string|URL,init?:RequestInit):Promise<
     await g.record(provider,kind,status,status===429?Math.max(1000,Number.isFinite(delay)?delay:60000):0);
     throw new AccessError(provider,kind,`HTTP ${status}. ${kind==="rejected_key"?"Provider rejected the API key; check registration/activation.":kind==="rate_limited"?"Retry after the provider cooldown.":status===413?"Query too large. Specify start_period and end_period and narrow the selection.":"Check endpoint availability and request parameters."}`);
   }
-  await abortable(g.record(provider,"healthy",response.status));checkCancelled();return response;
+  if(response.status!==202)await abortable(g.record(provider,"healthy",response.status));checkCancelled();return response;
 }

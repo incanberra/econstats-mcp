@@ -52,10 +52,40 @@ test('common results reject conflicting duplicates, bad dates and credential-bea
   expect(()=>observation('2026-02-30',1)).toThrow();
   expect(()=>finishResult('ABS',{},[dataSeries('test',{},url,{observations:[observation('2026-01',1),observation('2026-01',2)]})],at)).toThrow();
 });
-test('explicit refresh replaces the observation cache; invalid results are never cached',async()=>{
+test('explicit refresh replaces the observation cache while reusing validated FRED metadata; invalid results are never cached',async()=>{
   let calls=0,bad=true;globalThis.fetch=(async input=>{calls++;return new Response(JSON.stringify(String(input).includes('/observations')?{units:'lin',observations:[{date:'2026-01-01',value:bad?'bad':String(calls)}]}:{seriess:[{id:'TEST',units:'Percent'}]}));}) as typeof fetch;
   const cache=new LayeredCache(new MemoryCacheBackend()),r={tool:'fred_get_series',arguments:{series_id:'TEST',units:'lin',limit:1}},keys={FRED_KEY:'private_secret'};
-  await expect(fetchStructured(r,keys,cache)).rejects.toThrow();bad=false;const first=await fetchStructured(r,keys,cache);expect(calls).toBe(4);const fresh=await fetchStructured(r,keys,cache,true);expect(calls).toBe(6);expect(fresh.series[0].observations[0].value).not.toBe(first.series[0].observations[0].value);expect(await fetchStructured(r,keys,cache)).toEqual(fresh);expect(calls).toBe(6);expect(JSON.stringify(fresh)).not.toContain('private_secret');
+  await expect(fetchStructured(r,keys,cache)).rejects.toThrow();bad=false;const first=await fetchStructured(r,keys,cache);expect(calls).toBe(3);const fresh=await fetchStructured(r,keys,cache,true);expect(calls).toBe(4);expect(fresh.series[0].observations[0].value).not.toBe(first.series[0].observations[0].value);expect(await fetchStructured(r,keys,cache)).toEqual(fresh);expect(calls).toBe(4);expect(JSON.stringify(fresh)).not.toContain('private_secret');
+});
+test('FRED date ranges map to observation_start/end and reject invalid or reversed bounds locally',async()=>{
+  const seenUrls:string[]=[];
+  globalThis.fetch=(async input=>{
+    seenUrls.push(String(input));
+    return new Response(JSON.stringify(String(input).includes('/observations')?{units:'lin',observations:[{date:'2008-09-01',value:'6.1'}]}:{seriess:[{id:'UNRATE',units:'Percent',frequency:'Monthly'}]}));
+  }) as typeof fetch;
+  const cache=new LayeredCache(new MemoryCacheBackend()),keys={FRED_KEY:'private_secret'};
+  await expect(fetchStructured({tool:'fred_get_series',arguments:{series_id:'UNRATE',start_period:'2020-01-01',end_period:'2019-01-01'}},keys,cache)).rejects.toThrow('start_period must not be after end_period');
+  await expect(fetchStructured({tool:'fred_get_series',arguments:{series_id:'UNRATE',start_period:'2020-02-30'}},keys,cache)).rejects.toThrow('Invalid calendar date');
+  expect(seenUrls.length).toBe(0);
+  const res=await fetchStructured({tool:'fred_get_series',arguments:{series_id:'UNRATE',limit:12,units:'lin',start_period:'2008-01-01',end_period:'2009-12-31'}},keys,cache);
+  expect(res.series[0].observations[0].period).toBe('2008-09-01');
+  const obsUrl=seenUrls.find(u=>u.includes('/observations'))!;
+  expect(obsUrl).toContain('observation_start=2008-01-01');
+  expect(obsUrl).toContain('observation_end=2009-12-31');
+  // Reordered argument keys hit the deterministic stable() cache key with 0 additional fetches.
+  const callsBefore=seenUrls.length;
+  await fetchStructured({tool:'fred_get_series',arguments:{end_period:'2009-12-31',start_period:'2008-01-01',units:'lin',limit:12,series_id:'UNRATE'}},keys,cache);
+  expect(seenUrls.length).toBe(callsBefore);
+});
+test('BLS structured queries disable catalog metadata for JOLTS JT* series',async()=>{
+  let sentBody:any;
+  globalThis.fetch=(async(_input,init)=>{
+    sentBody=JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({status:'REQUEST_SUCCEEDED',Results:{series:[{seriesID:'JTS000000000000000JOL',data:[{year:'2026',period:'M01',value:'7500'}]}]}}));
+  }) as typeof fetch;
+  const res=await fetchStructured({tool:'bls_get_series',arguments:{series_ids:['JTS000000000000000JOL'],start_year:'2026',end_year:'2026'}},{},new LayeredCache(new MemoryCacheBackend()));
+  expect(sentBody.catalog).toBe(false);
+  expect(res.series[0].observations[0].value).toBe(7500);
 });
 test('unsupported BEA datasets fail before sending misleading parameters',async()=>{
   let calls=0;globalThis.fetch=(async()=>{calls++;throw Error('unexpected');}) as unknown as typeof fetch;

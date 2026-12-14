@@ -1,3 +1,5 @@
+import { schemaHash } from "../src/release";
+import { version } from "../package.json";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -22,10 +24,13 @@ await Promise.all(Array.from({ length: 2 }, async (_, n) => {
   const client = new Client({ name: `econstats-hosted-check-${n}`, version: "1" });
   try {
     await client.connect(new StreamableHTTPClientTransport(endpoint, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-    if ((await client.listTools()).tools.length !== 41) throw new Error("Expected 41 tools.");
+    const {tools} = await client.listTools();
+    if (tools.length !== 43) throw new Error("Expected 43 tools.");
     const result = await client.callTool({ name: "connection_health", arguments: { sources: ["FRED"], probe: false } });
+    const release = (result.structuredContent as any)?.release;
+    if (release?.version !== version || release?.schemaSha256 !== schemaHash(tools) || release?.toolCount !== tools.length) throw new Error("Hosted schema or version mismatch.");
     if (result.isError) throw new Error("Offline provider readiness call failed.");
-    if ((await client.listTools()).tools.length !== 41) throw new Error("Repeated tool discovery failed.");
+    if ((await client.listTools()).tools.length !== 43) throw new Error("Repeated tool discovery failed.");
     const domains = await client.callTool({ name: "faostat_list_domains", arguments: {} });
     const installed = (domains.structuredContent as any)?.domains;
     if (domains.isError || installed?.length !== 4 || installed.some((d: any) => !d.installed)) throw new Error("Production FAOSTAT snapshots are missing.");

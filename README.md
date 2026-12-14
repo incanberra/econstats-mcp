@@ -2,9 +2,20 @@
 
 Economic data MCP server with an economist's methodology guide. Connects FRED, BLS, BEA, IMF, OECD, Eurostat, BIS, EIA, World Bank, ECB, ABS, UN Comtrade, IMF PortWatch and FAOSTAT to any MCP-compatible client.
 
-## Version 3.2: shipping, food and fertiliser security
+## Version 3.4.0
 
-Adds **six tools**, bringing the server to **41 tools across 14 providers**:
+The desktop and hosted servers expose the same **43 tools across 14 providers**.
+Use `ecb_list_datasets` and `ecb_get_structure` before querying unfamiliar ECB
+series. `select_source` supports historical windows and `fresh=true` to bypass
+cached observations during verification. With no window, it requests 12
+observations by default. `connection_health` reports the version, build commit,
+tool count and SHA-256 of the public schemas under `release`.
+
+See [deployment, parity checks and rollback](docs/release.md).
+
+## Shipping, food and fertiliser security
+
+Six tools cover two additional sources.
 
 - **IMF PortWatch:** search ports/chokepoints, inspect fields and retrieve daily
   vessel calls, estimated port shipment volumes and chokepoint vessel capacity.
@@ -27,9 +38,7 @@ The previous working 35-tool source is saved as GitHub branch
 
 EconStats is deployed from this GitHub repository to a Northflank combined build
 and deployment service. ChatGPT connects to the hosted `/mcp` endpoint using
-Auth0 OAuth. Sign-in and discovery of all **35 tools** were verified on
-19 October 2026; public health and OAuth resource metadata were checked again
-on 20 October 2026 and returned HTTP 200.
+Auth0 OAuth.
 
 | Setting | Current deployment |
 | --- | --- |
@@ -37,13 +46,11 @@ on 20 October 2026 and returned HTTP 200.
 | MCP endpoint | https://p01--econstatsmcp--yg9w56v8wz4m.code.run/mcp |
 | Public liveness check | https://p01--econstatsmcp--yg9w56v8wz4m.code.run/health |
 | GitHub deployment branch | `codex/northflank-deployment` |
-| Pull request | [#11](https://github.com/incanberra/econstats-mcp/pull/11), open draft at this checkpoint |
 | Build / port | Root `Dockerfile`; container port `3000`; HTTPS provided by Northflank |
 | Authentication | `MCP_AUTH_MODE=oauth`; Auth0 JWT access tokens; scope `econstats:read`; explicit user allowlist |
 | Storage | Memory-only by default; cache, budgets and observed revision history reset on restart |
 
-The deployment branch remains the live source until PR #11 is merged. The
-deployment changes are not yet on `main`. The container uses pinned Bun 1.3.10,
+Promote the tested main commit to the deployment branch by fast-forward. The container uses pinned Bun 1.3.10,
 runs as a non-root user and creates a separate stateless MCP server/transport per
 request. It also provides request limits, graceful shutdown and connection logs
 that omit credentials. GitHub checks cover regressions and the production image.
@@ -269,7 +276,7 @@ codex mcp add econstats --env MCP_PORT=0 --env PORT=0 -- bun --env-file=/absolut
 
 On Windows, use absolute paths to `bun.exe`, `.env`, and `src/index.ts`. Restart Codex after registering or updating the server.
 
-For the existing default Windows installation, run `powershell -ExecutionPolicy Bypass -File scripts/update-installed.ps1` from this branch. The updater checks the expected fork and tracked working-tree changes, uses a fast-forward update, installs locked dependencies, runs type checking/tests and verifies that `.env` was unchanged without displaying it. It stops instead of resetting divergent local work. This helper was syntax-checked; it was not run against the protected installation during this task. The live checks exercised the development checkout.
+For the existing Windows installation, use the [pinned release updater](docs/release.md#desktop-connection).
 
 ### OpenBB
 
@@ -605,6 +612,8 @@ Startup prefetch is disabled by default because short-lived stdio clients can cr
 | `eia_get_data` | Fetch selected EIA energy observations with reported units and safe citations |
 | `worldbank_get_data` | World Bank development indicators (200+ countries) |
 | `worldbank_search` | Search World Bank indicators |
+| `ecb_list_datasets` | Find ECB dataflows |
+| `ecb_get_structure` | Inspect ordered dimensions and valid codes |
 | `ecb_get_data` | ECB data (euro area rates, HICP, money supply) |
 | `inflation_adjust` | Convert dollar amounts between dates using CPI-U |
 | `check_release_calendar` | Check if today is a data release day |

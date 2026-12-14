@@ -3,8 +3,7 @@ import {parse} from 'csv-parse/sync';
 import iso from 'i18n-iso-countries';
 import {type LayeredCache} from './cache';
 import {checkedJson,worldBankPages,worldBankUrl,formatWorldBank,ecbUrl,formatEcb} from './legacy';
-import {fetchRetry} from './http';
-import {buildImfDataUrl} from './imf';
+import {buildImfDataUrl,requestImf} from './imf';
 import {buildOecdDataUrl,requestOecd} from './oecd';
 import {buildBisDataUrl,buildBisStructureUrl,getBisDefinition,validateBisKey,formatBisCsv,requestBis} from './bis';
 import {buildEurostatDataUrl,buildEurostatStructureUrl,validateEurostatFilters,formatEurostatJson,requestEurostat} from './eurostat';
@@ -12,7 +11,7 @@ import {buildEiaDataUrl,buildEiaMetadataUrl,validateEiaSelection,formatEiaData,r
 import {type SeriesEvidence,type Observation,type Adjustment,requireEvidence as check,numeric,frequency,finishEvidence,expectedTransformation} from './evidence';
 import type {Retrieval,Measure,Source} from './selection';
 import {buildAbsDataUrl,buildAbsStructureUrl,requestAbs,sdmxDefinition,validateSdmxKey,parseAbsCsv,type SdmxDefinition} from './abs';
-import type {DataResult} from './result';
+import {stable,type DataResult} from './result';
 
 type Keys={FRED_KEY?:string;BLS_KEY?:string;BEA_KEY?:string;EIA_KEY?:string};
 const iso3=(code:string)=>code==='U2'?'EA':iso.alpha2ToAlpha3(code)||code;
@@ -194,10 +193,10 @@ export function parseEcbEvidence(data:any,url:URL):SeriesEvidence {
   return base('ECB','ecb_deposit_rate','EA',dims.FREQ,'percent_per_annum','not_applicable',{...dims,...attrs},Object.entries(series.observations).flatMap(([i,v]:[string,any])=>v[0]==null?[]:[{period:times[Number(i)].id,value:v[0],attributes:decode(s.attributes.observation,v.slice(1))}]),url);
 }
 
-export async function eiaObservationResponse(cache:LayeredCache,url:URL,p:any,meta:any,key?:string){
+export async function eiaObservationResponse(cache:LayeredCache,url:URL,p:any,meta:any,key?:string,fresh=false){
   return cache.getOrCompute(`eia:observations:v2:${url}`,3600,async()=>{
     const data=await requestEia(url,key);formatEiaData(data,url,p,meta);return {data,retrievedAt:new Date().toISOString()};
-  });
+  },fresh);
 }
 
 export function parseAbsEvidence(data:DataResult,def:SdmxDefinition):SeriesEvidence {
@@ -218,8 +217,8 @@ export function parseAbsEvidence(data:DataResult,def:SdmxDefinition):SeriesEvide
   return e;
 }
 
-export async function selectionEvidence(r:Retrieval,keys:Keys,cache:LayeredCache,range:{startPeriod?:string;endPeriod?:string}={}):Promise<SeriesEvidence> {
-  const a=r.arguments,cacheKey=`selection:evidence:v3:${JSON.stringify([r,range])}`;
+export async function selectionEvidence(r:Retrieval,keys:Keys,cache:LayeredCache,range:{startPeriod?:string;endPeriod?:string}={},fresh=false):Promise<SeriesEvidence> {
+  const a=r.arguments,cacheKey=`selection:evidence:v3:${stable([r,range])}`;
   return cache.getOrCompute(cacheKey,r.tool==='fred_get_series'?900:3600,async()=>{
     let e:SeriesEvidence;
     if(r.tool==='abs_get_data'){
@@ -243,7 +242,7 @@ export async function selectionEvidence(r:Retrieval,keys:Keys,cache:LayeredCache
     }else if(r.tool==='oecd_get_data'||r.tool==='imf_get_data'){
       const oecd=r.tool==='oecd_get_data',p={datasetId:a.dataset_id,databaseId:a.database_id,seriesKey:a.series_key,startPeriod:a.start_period,endPeriod:a.end_period,limit:a.limit};
       const url=oecd?buildOecdDataUrl(p):buildImfDataUrl(p);
-      const csv=oecd?await requestOecd(url):await(await fetchRetry(url,{headers:{Accept:'application/vnd.sdmx.data+csv;version=2.0.0'}})).text();
+      const csv=oecd?await requestOecd(url):await requestImf(url,false);
       e=parseCpiCsv(oecd?'OECD':'IMF',csv,a.series_key,url);
     }else if(r.tool==='bis_get_data'){
       const structureUrl=buildBisStructureUrl(a.dataset_id);
@@ -258,7 +257,7 @@ export async function selectionEvidence(r:Retrieval,keys:Keys,cache:LayeredCache
       check(keys.EIA_KEY,'missing_key','EIA API key is not configured.');
       const p={route:a.route,frequency:a.frequency,fields:a.data_fields,facets:a.facets,startPeriod:a.start_period,endPeriod:a.end_period,length:a.length},mu=buildEiaMetadataUrl(p.route);
       const meta=await cache.getOrCompute(`eia:metadata:v1:${mu}`,86400,()=>requestEia(mu,keys.EIA_KEY));validateEiaSelection(meta,p);
-      const url=buildEiaDataUrl(p),response=await eiaObservationResponse(cache,url,p,meta,keys.EIA_KEY);e=parseEiaEvidence(response.data,url,p,meta);e.retrievedAt=response.retrievedAt;
+      const url=buildEiaDataUrl(p),response=await eiaObservationResponse(cache,url,p,meta,keys.EIA_KEY,fresh);e=parseEiaEvidence(response.data,url,p,meta);e.retrievedAt=response.retrievedAt;
     }else if(r.tool==='worldbank_get_data'){
       const p={countryCodes:a.country_codes,indicator:a.indicator,startYear:a.start_year,endYear:a.end_year},url=worldBankUrl(p);
       const mu=new URL(`https://api.worldbank.org/v2/indicator/${p.indicator}?format=json&source=2&per_page=100`);
@@ -270,5 +269,5 @@ export async function selectionEvidence(r:Retrieval,keys:Keys,cache:LayeredCache
     check(e.observations.length,'no_data','Provider returned no numeric observations for the requested transformation.');
     const canonical=finishEvidence(e,10000),start=range.startPeriod??a.start_period,end=range.endPeriod??a.end_period;
     return finishEvidence({...canonical,observations:canonical.observations.filter(o=>(!start||periodBoundary(o.period,true)>=periodBoundary(start))&&(!end||periodBoundary(o.period)<=periodBoundary(end,true)))},a.limit??a.length??120);
-  });
+  },fresh);
 }

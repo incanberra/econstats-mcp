@@ -1,4 +1,5 @@
 import {AccessError,providerFetch} from './access';
+import {readBoundedText} from './http';
 import {attributes,dataSeries,finishResult,observation,stable,type DataSeries} from './result';
 import type {LayeredCache} from './cache';
 
@@ -49,7 +50,7 @@ export async function requestComtrade(url:URL,key?:string){
  if(url.origin!==ROOT||!/^\/(?:files\/v1\/app\/reference\/[A-Za-z0-9]+\.json|(?:public|data)\/v1\/(?:preview|get|getDa)\/C\/[AM]\/(?:HS|H[0-6]))$/.test(url.pathname)||[...url.searchParams.keys()].some(k=>/key|token|secret/i.test(k)))fail('Unsupported Comtrade endpoint.');
  const auth=url.pathname.startsWith('/data/');requireCredential(auth?'authenticated':'preview',key);
  const response=await providerFetch(url,{headers:{Accept:'application/json',...(auth?{'Ocp-Apim-Subscription-Key':key!}:{})},redirect:'error'});
- const text=await response.text();if(text.length>12_000_000)throw new AccessError('COMTRADE','invalid_response','Response exceeded the local size limit. Narrow the query.');
+ const text=await readBoundedText(response,12_000_000,'COMTRADE');
  let body:any;try{body=JSON.parse(text.replace(/^\uFEFF/,''));}catch{throw new AccessError('COMTRADE','invalid_response','Expected JSON; no response body was retained.');}
  if(!body||body.error||body.errorCode||(body.statusCode!==undefined&&body.statusCode!==200)||body.validation?.status==='Error')throw new AccessError('COMTRADE','invalid_response','Provider rejected the query or returned an error envelope.');
  return body;

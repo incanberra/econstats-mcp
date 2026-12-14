@@ -1,3 +1,4 @@
+import {checkContract} from "./contract";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { createServer, type Server } from "node:http";
@@ -105,12 +106,13 @@ test("multiple real SDK clients can initialize, discover and call tools concurre
       await client.connect(transport);
       expect(client.getInstructions()).toContain("SOURCE ROUTING");
       const list = await client.listTools();
-      expect(list.tools).toHaveLength(41);
+      expect(list.tools).toHaveLength(43);
+      await checkContract(client, list.tools);
       const result = await client.callTool({ name: "connection_health", arguments: { sources: ["FRED"], probe: false } });
       expect(result.isError).not.toBe(true);
       expect(JSON.stringify(result)).not.toContain(token);
       // A second call catches accidental reuse of a stateless HTTP transport.
-      expect((await client.listTools()).tools).toHaveLength(41);
+      expect((await client.listTools()).tools).toHaveLength(43);
     } finally { await client.close(); }
   }));
 }, 20000);
