@@ -58,7 +58,11 @@ export async function buildSnapshot(domain:FaostatDomain,zipPath:string,output:s
         const id=row[dimension+' Code'],label=row[dimension];if(!/^\d+$/.test(id)||!label)throw new Error('Missing FAOSTAT dimension.');
         const key=dimension+':'+id;if(!known.has(key)){known.set(key,label);code.run(dimension.toLowerCase(),id,label);}else if(known.get(key)!==label)throw new Error('Conflicting FAOSTAT dimension labels.');
       }
-      if(!row.Unit||row.Value!==''&&!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(row.Value))throw new Error('Invalid FAOSTAT unit/value.');
+      if(!row.Unit||row.Value!==''&&!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(row.Value)) {
+        const details = {domain, year, element:row['Element Code'], label:row.Element?.slice(0,80), item:row['Item Code'],
+          unit:row.Unit?.slice(0,60), value:row.Value?.slice(0,60), flag:row.Flag?.slice(0,10)};
+        throw new Error('Invalid FAOSTAT unit/value. ' + JSON.stringify(details));
+      }
       const value=row.Value===''?null:Number(row.Value);if(value!==null&&!Number.isFinite(value))throw new Error('Non-finite FAOSTAT value.');
       insert.run(Number(row['Area Code']),Number(row['Item Code']),Number(row['Element Code']),year,row.Unit,value,row.Flag??'',row.Note??'');
       count++;min=Math.min(min,year);max=Math.max(max,year);if(count%10000===0)db.exec('COMMIT; BEGIN');
