@@ -54,8 +54,8 @@ export class RequestGovernor {
         let s=path?await readStored(path,true):this.states.get(p);
         if(s&&(!Number.isFinite(s.started)||!Number.isInteger(s.used)||s.used<0||!Number.isFinite(s.blockedUntil)))throw new Error("Corrupt local budget state; no upstream request sent.");
         if(!s)s=fresh();
-        if(s.lastStarted!==undefined&&!Number.isFinite(s.lastStarted)||s.dailyAttempts!==undefined&&(!Array.isArray(s.dailyAttempts)||s.dailyAttempts.some(t=>!Number.isFinite(t))))throw new Error("Corrupt local rate state; no upstream request sent.");
-        if(s.dailyAttempts)s.dailyAttempts=s.dailyAttempts.filter(t=>t>now-86400000);
+        if(s.lastStarted!==undefined&&!Number.isFinite(s.lastStarted)||s.dailyAttempts!==undefined&&(!Array.isArray(s.dailyAttempts)||s.dailyAttempts.some((t:unknown)=>!Number.isFinite(t))))throw new Error("Corrupt local rate state; no upstream request sent.");
+        if(s.dailyAttempts)s.dailyAttempts=s.dailyAttempts.filter((t:number)=>t>now-86400000);
         if(now-s.started>=3600000){s.started=now;s.used=0;if(s.status==="budget_exhausted")s.status="not_checked";}
         if(s.status==="rate_limited"&&s.blockedUntil<=now)s.status="not_checked";
         const value=fn(s);this.states.set(p,s);if(path)await atomicWrite(path,s);return value;
