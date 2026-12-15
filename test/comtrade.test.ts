@@ -94,3 +94,23 @@ test('Comtrade health distinguishes public availability from authenticated acces
 test('Comtrade reports missing requested product cells separately from numeric null observations',async()=>{
  mock({data:[row()]});const r=await fetchComtradeData({...params(),product_codes:['8703','8704']});expect(r.coverage.requestedCells).toBe(2);expect(r.coverage.returnedCells).toBe(1);expect(r.coverage.missingCells).toEqual([{period:'2023',productCode:'8704'}]);expect(r.coverage.missingValues).toBe(0);
 });
+
+test('Comtrade preserves successful cached partitions after a failed year',async()=>{
+ const c=cache(),p={...params(),periods:['2022','2023']};const calls:string[]=[];let fail=true;
+ globalThis.fetch=(async(input:any)=>{
+  const period=new URL(input).searchParams.get('period')!;calls.push(period);
+  if(period==='2023'&&fail)return new Response('temporary',{status:503});
+  return new Response(JSON.stringify({data:[row({period:Number(period)})]}));
+ }) as typeof fetch;
+ await expect(fetchComtradeData(p,undefined,c)).rejects.toThrow('unavailable');
+ fail=false;
+ const result=await fetchComtradeData(p,undefined,c);
+ expect(calls).toEqual(['2022','2023','2023']);
+ expect(result.series[0].observations.map(o=>o.period)).toEqual(['2022','2023']);
+},10000);
+test('Comtrade retries one short provider cooldown',async()=>{
+ let calls=0;
+ globalThis.fetch=(async()=>++calls===1?new Response('slow down',{status:429,headers:{'Retry-After':'1'}}):new Response(JSON.stringify({data:[row()]}))) as typeof fetch;
+ const result=await fetchComtradeData(params());
+ expect(calls).toBe(2);expect(result.series[0].observations[0].value).toBe(100);
+},10000);

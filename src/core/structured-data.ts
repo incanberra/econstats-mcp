@@ -132,7 +132,7 @@ export async function fetchStructured(r:Retrieval,keys:Keys,cache:LayeredCache,f
   if(r.tool==='comtrade_get_data'){
     const params=a as ComtradeDataParams;validateComtradeData(params);
     if(params.access_mode==='authenticated'&&!keys.COMTRADE_KEY)throw new AccessError('COMTRADE','missing_key','Set COMTRADE_API_KEY locally, or explicitly choose preview.');
-    return cache.getOrCompute(`public:comtrade:v1:${stable(params)}`,3600,()=>fetchComtradeData(params,keys.COMTRADE_KEY),fresh);
+    return cache.getOrCompute(`public:comtrade:v1:${stable(params)}`,3600,()=>fetchComtradeData(params,keys.COMTRADE_KEY,cache,fresh),fresh);
   }
   // Refresh bypasses observation caches, never local budgets/cooldowns. Metadata can be cached.
   const compute=async():Promise<DataResult>=>{
