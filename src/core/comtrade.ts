@@ -1,4 +1,6 @@
 import {AccessError,providerFetch} from './access';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {requestSignal,checkCancelled} from './request-context';
 import {readBoundedText} from './http';
 import {attributes,dataSeries,finishResult,observation,stable,type DataSeries} from './result';
 import type {LayeredCache} from './cache';
@@ -49,7 +51,14 @@ export function comtradeUrl(kind:'data'|'availability',a:ComtradeSelection,perio
 export async function requestComtrade(url:URL,key?:string){
  if(url.origin!==ROOT||!/^\/(?:files\/v1\/app\/reference\/[A-Za-z0-9]+\.json|(?:public|data)\/v1\/(?:preview|get|getDa)\/C\/[AM]\/(?:HS|H[0-6]))$/.test(url.pathname)||[...url.searchParams.keys()].some(k=>/key|token|secret/i.test(k)))fail('Unsupported Comtrade endpoint.');
  const auth=url.pathname.startsWith('/data/');requireCredential(auth?'authenticated':'preview',key);
- const response=await providerFetch(url,{headers:{Accept:'application/json',...(auth?{'Ocp-Apim-Subscription-Key':key!}:{})},redirect:'error'});
+ const init:RequestInit={headers:{Accept:'application/json',...(auth?{'Ocp-Apim-Subscription-Key':key!}:{})},redirect:'error'};
+ let response:Response;
+ try{response=await providerFetch(url,init);}
+ catch(e){
+  if(!(e instanceof AccessError)||e.kind!=='rate_limited'||e.retryAfterMs===undefined||e.retryAfterMs>3000)throw e;
+  await sleep(e.retryAfterMs+100,undefined,{signal:requestSignal()});checkCancelled();
+  response=await providerFetch(url,init);
+ }
  const text=await readBoundedText(response,12_000_000,'COMTRADE');
  let body:any;try{body=JSON.parse(text.replace(/^\uFEFF/,''));}catch{throw new AccessError('COMTRADE','invalid_response','Expected JSON; no response body was retained.');}
  if(!body||body.error||body.errorCode||(body.statusCode!==undefined&&body.statusCode!==200)||body.validation?.status==='Error')throw new AccessError('COMTRADE','invalid_response','Provider rejected the query or returned an error envelope.');
@@ -120,17 +129,23 @@ export function parseComtradeData(b:any,a:ComtradeDataParams,url:URL,retrievedAt
  if(typeof b.count==='number')result.coverage.upstreamTotalRows=b.count;
  return result;
 }
-export async function fetchComtradeData(a:ComtradeDataParams,key?:string){
+export async function fetchComtradeData(a:ComtradeDataParams,key?:string,cache?:LayeredCache,fresh=false){
  validateComtradeData(a);requireCredential(a.access_mode,key);
- const combined=new Map<string,DataSeries>(),partitions=[],returnedCells=new Set<string>();let truncated=a.access_mode==='preview';
+ const combined=new Map<string,DataSeries>(),partitions=[],returnedCells=new Set<string>(),retrievals:string[]=[];let truncated=a.access_mode==='preview';
  for(const period of a.periods){
-  const url=comtradeUrl('data',a,period),body=await requestComtrade(url,key),r=parseComtradeData(body,a,url,new Date().toISOString());
+  const single={...a,periods:[period]},url=comtradeUrl('data',single,period);
+  const work=async()=>{
+   const body=await requestComtrade(url,key),r=parseComtradeData(body,single,url,new Date().toISOString());
+   return {r,products:[...new Set<string>(body.data.map((row:any)=>String(row.cmdCode)))],rows:body.data.length};
+  };
+  const entry=cache?await cache.getOrCompute(`comtrade:partition:v1:${stable(single)}`,3600,work,fresh):await work();
+  const {r}=entry;retrievals.push(r.retrievedAt);
   truncated ||=r.coverage.truncated;
-  for(const row of body.data)returnedCells.add(`${period}:${row.cmdCode}`);
-  partitions.push({period,returnedRows:body.data.length,recordCap:a.max_records,possiblyTruncated:r.coverage.truncated});
-  for(const s of r.series){const old=combined.get(s.id);if(old){if(old.unit!==s.unit||old.unitMultiplier!==s.unitMultiplier)throw new Error('Conflicting Comtrade units across periods.');old.observations.push(...s.observations);old.urls.push(...s.urls);}else combined.set(s.id,s);}
+  for(const product of entry.products)returnedCells.add(`${period}:${product}`);
+  partitions.push({period,returnedRows:entry.rows,recordCap:a.max_records,possiblyTruncated:r.coverage.truncated,retrievedAt:r.retrievedAt});
+  for(const s of r.series){const old=combined.get(s.id);if(old){if(old.unit!==s.unit||old.unitMultiplier!==s.unitMultiplier)throw new Error('Conflicting Comtrade units across periods.');old.observations.push(...s.observations);old.urls.push(...s.urls);}else combined.set(s.id,{...s,observations:[...s.observations],urls:[...s.urls]});}
  }
- const result=finishResult('COMTRADE',a as unknown as Record<string,unknown>,[...combined.values()],new Date().toISOString(),12,[`Access mode: ${a.access_mode}. Preview completeness is always unverified; capped responses are partial.`,`Requested period coverage: ${JSON.stringify(partitions)}`,'Missing product/period combinations are not zeroes. No retry, pagination, aggregation or mirror substitution is performed.','Only final merchandise data in classic mode are supported. Source publication time is not inferred from retrieval time.'],null,truncated);
+ const result=finishResult('COMTRADE',a as unknown as Record<string,unknown>,[...combined.values()],retrievals.sort()[0],12,[`Access mode: ${a.access_mode}. Preview completeness is always unverified; capped responses are partial.`,`Requested period coverage: ${JSON.stringify(partitions)}`,'Missing product/period combinations are not zeroes. Short cooldowns may be retried once. No pagination, aggregation or mirror substitution is performed. Retrieval time is the oldest partition retrieval time.','Only final merchandise data in classic mode are supported. Source publication time is not inferred from retrieval time.'],null,truncated);
  result.coverage.requestedCells=a.periods.length*a.product_codes.length;
  result.coverage.returnedCells=returnedCells.size;
  result.coverage.missingCells=a.periods.flatMap(period=>a.product_codes.filter(productCode=>!returnedCells.has(`${period}:${productCode}`)).map(productCode=>({period,productCode})));
